@@ -1096,4 +1096,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## 📜 License
 
-Draft is licensed under the **GNU General Public License v2.0 (GPL v2)** — the same license that has preserved the freedom of Git and the Linux kernel for decades. See [LICENSE](LICENSE) for details.
+Draft is licensed under the **GNU General Public License v2.0 (GPL v2)**. See [LICENSE](LICENSE) for details.
