@@ -656,8 +656,7 @@ impl ConvergeEngine {
         // If target did not exist yet, auto-create it now with RAII rollback guard and lock it.
         // Drop order: `_new_target_lock` unlocks BEFORE `auto_created_guard` removes dir on error.
         let mut auto_created_guard: Option<AutoCreatedDimGuard> = None;
-        let _new_target_lock: Option<DimensionLockGuard>;
-        if !target_existed {
+        let _new_target_lock: Option<DimensionLockGuard> = if !target_existed {
             let _ = dim_mgr.create_dimension(&target, None, None)?;
             auto_created_guard = Some(AutoCreatedDimGuard::new(dims_dir.join(&target)));
             let lock = DimensionLockGuard::acquire_timeout(
@@ -668,10 +667,10 @@ impl ConvergeEngine {
                 Duration::from_secs(5),
             )
             .map_err(|e| ConvergenceError::LockFailure(target.clone(), e.to_string()))?;
-            _new_target_lock = Some(lock);
+            Some(lock)
         } else {
-            _new_target_lock = None;
-        }
+            None
+        };
 
         let target_repo = DimensionRepository::for_dimension(Arc::clone(&self.repo), &target)?;
         let target_ws = target_repo.workdir();

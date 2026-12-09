@@ -120,12 +120,19 @@ impl WalEngine {
 
     fn next_seq_unlocked(&self) -> Result<u64, SyncError> {
         let disk_max = self.read_disk_max_seq_unlocked();
-        let next = WAL_SEQ_COUNTER
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                Some(cur.max(disk_max).saturating_add(1))
-            })
-            .map(|prev| prev.max(disk_max).saturating_add(1))
-            .unwrap_or_else(|_| disk_max.saturating_add(1));
+        let mut cur = WAL_SEQ_COUNTER.load(Ordering::SeqCst);
+        let next = loop {
+            let candidate = cur.max(disk_max).saturating_add(1);
+            match WAL_SEQ_COUNTER.compare_exchange_weak(
+                cur,
+                candidate,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break candidate,
+                Err(actual) => cur = actual,
+            }
+        };
 
         let seq_path = self.seq_file_path();
         if let Ok(mut f) = OpenOptions::new()

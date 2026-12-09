@@ -202,8 +202,7 @@ impl WeaveEngine {
 
         // Auto-create target only AFTER all woven commits succeed cleanly; clean up on failure.
         let mut auto_created_guard: Option<AutoCreatedDimGuard> = None;
-        let _new_target_lock: Option<DimensionLockGuard>;
-        if !target_existed {
+        let _new_target_lock: Option<DimensionLockGuard> = if !target_existed {
             let _ = dim_mgr.create_dimension(target, None, None)?;
             auto_created_guard = Some(AutoCreatedDimGuard::new(dims_dir.join(target)));
             let lock = DimensionLockGuard::acquire_timeout(
@@ -214,10 +213,10 @@ impl WeaveEngine {
                 Duration::from_secs(5),
             )
             .map_err(|e| ConvergenceError::LockFailure(target.to_string(), e.to_string()))?;
-            _new_target_lock = Some(lock);
+            Some(lock)
         } else {
-            _new_target_lock = None;
-        }
+            None
+        };
 
         let target_repo = DimensionRepository::for_dimension(Arc::clone(&self.repo), target)?;
 
