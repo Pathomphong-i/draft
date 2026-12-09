@@ -2,10 +2,12 @@
 
 use crate::cas::{ObjectId, ObjectType};
 use crate::error::DaftError;
+use crate::graph::GraphError;
 use crate::merge::checkout_tree;
 use crate::object::Commit;
 use crate::refs::ReferenceTarget;
 use crate::repo::Repository;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResetMode {
@@ -29,7 +31,11 @@ pub fn resolve_commit(repo: &Repository, rev: &str) -> Result<ObjectId, DaftErro
             .map_err(|_| DaftError::Config(format!("Invalid revision specifier '{}'", rev)))?;
         let mut curr =
             crate::refs::peel_reference(repo.dft_dir(), "HEAD").map_err(DaftError::Ref)?;
+        let mut visited = HashSet::new();
         for _ in 0..count {
+            if !visited.insert(curr) {
+                return Err(DaftError::Graph(GraphError::CycleDetected(curr)));
+            }
             let raw = repo.cas().read_raw(&curr)?;
             let commit = Commit::deserialize(&raw.data)?;
             if commit.parents.is_empty() {
@@ -49,16 +55,22 @@ pub fn resolve_commit(repo: &Repository, rev: &str) -> Result<ObjectId, DaftErro
         return Ok(oid);
     }
 
-    // Try tag ref
+    // Try tag ref (with cycle-safe annotated tag peeling)
     let tag_ref = format!("refs/tags/{}", trimmed);
-    if let Ok(oid) = repo.refs().resolve(&tag_ref) {
-        // Peel tag if annotated
-        let raw = repo.cas().read_raw(&oid)?;
-        if raw.object_type == ObjectType::Tag {
-            let tag = crate::object::Tag::deserialize(&raw.data)?;
-            return Ok(tag.target);
+    if let Ok(mut oid) = repo.refs().resolve(&tag_ref) {
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(oid) {
+                return Err(DaftError::Config("Tag cycle detected".into()));
+            }
+            let raw = repo.cas().read_raw(&oid)?;
+            if raw.object_type == ObjectType::Tag {
+                let tag = crate::object::Tag::deserialize(&raw.data)?;
+                oid = tag.target;
+            } else {
+                return Ok(oid);
+            }
         }
-        return Ok(oid);
     }
 
     // Try direct ObjectId (hex)
@@ -100,7 +112,7 @@ pub fn reset(repo: &Repository, target: &str, mode: ResetMode) -> Result<ObjectI
             // Do not touch index or worktree
         }
         ResetMode::Mixed => {
-            // Reset index to target commit tree
+            // Reset index to target commit tree using header-only reads (no full blob decompression)
             let mut tree_files = std::collections::BTreeMap::new();
             crate::diff::tree::flatten_tree(
                 repo.cas().as_ref(),
@@ -111,13 +123,18 @@ pub fn reset(repo: &Repository, target: &str, mode: ResetMode) -> Result<ObjectI
 
             let mut new_index = crate::index::Index::new();
             for (path, (fmode, oid)) in tree_files {
-                let raw_blob = repo.cas().read_raw(&oid)?;
+                let size = if fmode.is_gitlink() {
+                    0
+                } else {
+                    let (_obj_type, declared_size) = repo.cas().read_header(&oid)?;
+                    declared_size as u32
+                };
                 let entry = crate::index::IndexEntry::new(
                     path,
                     oid,
                     fmode.0,
                     crate::index::Stage::Normal,
-                    raw_blob.data.len() as u32,
+                    size,
                 )?;
                 new_index.add_entry(entry);
             }

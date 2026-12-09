@@ -57,19 +57,30 @@ impl CommitAccessor for MemoryCommitGraph {
     }
 }
 
-/// Adapter allowing commit graph traversal directly on a CAS ObjectStore.
+/// Adapter allowing commit graph traversal directly on a CAS ObjectStore
+/// with an interior-mutable commit cache (thread-safe `Mutex` so `Send + Sync` is preserved).
 pub struct StoreCommitGraph<'a> {
     store: &'a ObjectStore,
+    cache: std::sync::Mutex<HashMap<ObjectId, Arc<Commit>>>,
 }
 
 impl<'a> StoreCommitGraph<'a> {
     pub fn new(store: &'a ObjectStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            cache: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 }
 
 impl<'a> CommitAccessor for StoreCommitGraph<'a> {
     fn get_commit(&self, id: &ObjectId) -> Result<Arc<Commit>, GraphError> {
+        if let Ok(cache) = self.cache.lock() {
+            if let Some(commit) = cache.get(id) {
+                return Ok(Arc::clone(commit));
+            }
+        }
+
         let raw = self
             .store
             .read_raw(id)
@@ -80,7 +91,10 @@ impl<'a> CommitAccessor for StoreCommitGraph<'a> {
                 id, raw.object_type
             )));
         }
-        let commit = Commit::deserialize(&raw.data)?;
-        Ok(Arc::new(commit))
+        let commit = Arc::new(Commit::deserialize(&raw.data)?);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(*id, Arc::clone(&commit));
+        }
+        Ok(commit)
     }
 }

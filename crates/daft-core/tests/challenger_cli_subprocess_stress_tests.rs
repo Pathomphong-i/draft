@@ -149,11 +149,11 @@ fn test_challenger_cli_missing_args_operations() {
         "diff with 2 non-existent revs should fail"
     );
 
-    // Empirical Bug Verification: diff with 1 rev ignores args.revisions[0] and runs diff_worktree_to_index
+    // diff with 1 non-existent rev now properly fails instead of silently ignoring the argument
     let diff_one_res = run_dft(root, &["diff", "nonexistent_rev_456"]);
     assert!(
-        diff_one_res.success(),
-        "Empirical confirmation: dft diff <rev> silently ignores the revision argument because diff.rs only checks len == 2"
+        !diff_one_res.success(),
+        "diff with 1 non-existent rev should fail instead of silently ignoring the revision argument"
     );
 
     // merge with non-existent branch

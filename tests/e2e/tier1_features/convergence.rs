@@ -275,7 +275,12 @@ pub fn test_splice_commit_range() {
     env.dft(&["dimension", "enter", "donor"]).assert_success();
     env.write_file("d1.txt", "d1");
     env.dft(&["add", "d1.txt"]).assert_success();
-    env.dft(&["commit", "-m", "donor commit"]).assert_success();
+    env.dft(&["commit", "-m", "donor commit 1"])
+        .assert_success();
+    env.write_file("d2.txt", "d2");
+    env.dft(&["add", "d2.txt"]).assert_success();
+    env.dft(&["commit", "-m", "donor commit 2"])
+        .assert_success();
 
     let res = env.dft(&["splice", "donor", "HEAD~1..HEAD", "--into", "recipient"]);
     res.assert_success();

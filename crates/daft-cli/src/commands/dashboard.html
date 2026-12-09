@@ -494,7 +494,7 @@
             <span class="repo-badge">v__VERSION__ Draft Multiverse</span>
         </a>
         <div style="display: flex; align-items: center; gap: 0.75rem;">
-            <a class="btn" href="/api/bundle" style="text-decoration: none;">📦 Bundle</a>
+            <button class="btn" onclick="downloadBundle()">📦 Bundle</button>
             <button class="btn" onclick="switchTab('terminal')">⚡ Terminal</button>
             <button class="btn btn-primary" onclick="copyClone()">📋 Clone</button>
         </div>
@@ -779,7 +779,7 @@
                     <button class="btn btn-primary" onclick="runCmd(`push origin ${currentDim}`)">⬆️ Push Active Dimension</button>
                     <button class="btn" onclick="runCmd(`pull origin ${currentDim}`)">⬇️ Pull Active Dimension</button>
                     <button class="btn" onclick="runCmd('remote -v')">🌐 Remotes</button>
-                    <a class="btn" href="/api/bundle" style="text-decoration: none;">📦 Download CAS Bundle</a>
+                    <button class="btn" onclick="downloadBundle()">📦 Download CAS Bundle</button>
                     <button class="btn" onclick="runCmd('export git')">🐙 Export Git Bridge</button>
                     <button class="btn" onclick="runCmd('compat git-bridge')">🔍 Git Bridge Status</button>
                 </div>
@@ -871,9 +871,44 @@
 
     <script>
         let currentPath = "";
-        let currentDim = "__ACTIVE_DIM__";
+        let currentDim = __ACTIVE_DIM_JSON__;
+        const DFT_UI_TOKEN = __UI_TOKEN_JSON__;
         let repoStateCache = null;
         const rawReadme = __README_JSON__;
+
+        function apiFetch(url, options = {}) {
+            const headers = Object.assign({}, options.headers || {}, {
+                'X-Draft-Token': DFT_UI_TOKEN
+            });
+            return fetch(url, Object.assign({}, options, { headers }));
+        }
+
+        function quoteArg(val) {
+            const s = String(val == null ? '' : val);
+            return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+        }
+
+        async function downloadBundle() {
+            try {
+                const res = await apiFetch('/api/bundle');
+                if (!res.ok) {
+                    const errText = await res.text();
+                    alert('Failed to download bundle: ' + errText);
+                    return;
+                }
+                const blob = await res.blob();
+                const objUrl = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = objUrl;
+                a.download = 'repository.bundle';
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+            } catch (err) {
+                alert('Failed to download bundle: ' + err);
+            }
+        }
 
         function switchTab(tabId) {
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -899,7 +934,7 @@
             currentPath = path;
             renderBreadcrumbs(path);
             try {
-                const res = await fetch(`/api/tree?path=${encodeURIComponent(path)}`);
+                const res = await apiFetch(`/api/tree?path=${encodeURIComponent(path)}`);
                 const data = await res.json();
                 const tbody = document.querySelector('#fileTable tbody');
                 tbody.innerHTML = '';
@@ -907,25 +942,47 @@
                 if (path !== "") {
                     const parentPath = path.includes('/') ? path.substring(0, path.lastIndexOf('/')) : '';
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `
-                        <td class="file-icon">📁</td>
-                        <td class="file-name" onclick="loadTree('${parentPath}')">..</td>
-                        <td class="file-size"></td>
-                    `;
+                    const tdIcon = document.createElement('td');
+                    tdIcon.className = 'file-icon';
+                    tdIcon.textContent = '📁';
+                    const tdName = document.createElement('td');
+                    tdName.className = 'file-name';
+                    tdName.textContent = '..';
+                    tdName.addEventListener('click', () => loadTree(parentPath));
+                    const tdSize = document.createElement('td');
+                    tdSize.className = 'file-size';
+                    tr.appendChild(tdIcon);
+                    tr.appendChild(tdName);
+                    tr.appendChild(tdSize);
                     tbody.appendChild(tr);
                 }
 
-                data.entries.forEach(e => {
+                const entries = Array.isArray(data.entries) ? data.entries : [];
+                entries.forEach(e => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `
-                        <td class="file-icon">${e.is_dir ? '📁' : '📄'}</td>
-                        <td class="file-name" onclick="${e.is_dir ? `loadTree('${e.path}')` : `loadBlob('${e.path}')`}">${e.name}</td>
-                        <td class="file-size">${e.is_dir ? '-' : formatBytes(e.size)}</td>
-                    `;
+                    const tdIcon = document.createElement('td');
+                    tdIcon.className = 'file-icon';
+                    tdIcon.textContent = e.is_dir ? '📁' : '📄';
+                    const tdName = document.createElement('td');
+                    tdName.className = 'file-name';
+                    tdName.textContent = e.name || '';
+                    tdName.addEventListener('click', () => {
+                        if (e.is_dir) {
+                            loadTree(e.path || '');
+                        } else {
+                            loadBlob(e.path || '');
+                        }
+                    });
+                    const tdSize = document.createElement('td');
+                    tdSize.className = 'file-size';
+                    tdSize.textContent = e.is_dir ? '-' : formatBytes(e.size || 0);
+                    tr.appendChild(tdIcon);
+                    tr.appendChild(tdName);
+                    tr.appendChild(tdSize);
                     tbody.appendChild(tr);
                 });
 
-                document.getElementById('fileCountBadge').textContent = `${data.entries.length} items`;
+                document.getElementById('fileCountBadge').textContent = `${entries.length} items`;
             } catch (err) {
                 console.error("Failed to load tree:", err);
             }
@@ -933,7 +990,12 @@
 
         function renderBreadcrumbs(path) {
             const bar = document.getElementById('breadcrumbsBar');
-            bar.innerHTML = `<span class="breadcrumb-link" onclick="loadTree('')">Draft</span>`;
+            bar.innerHTML = '';
+            const rootSpan = document.createElement('span');
+            rootSpan.className = 'breadcrumb-link';
+            rootSpan.textContent = 'Draft';
+            rootSpan.addEventListener('click', () => loadTree(''));
+            bar.appendChild(rootSpan);
             if (!path) return;
 
             const parts = path.split('/');
@@ -941,7 +1003,12 @@
             parts.forEach((p, idx) => {
                 accumulated += (idx > 0 ? '/' : '') + p;
                 const pathCopy = accumulated;
-                bar.innerHTML += ` / <span class="breadcrumb-link" onclick="loadTree('${pathCopy}')">${p}</span>`;
+                bar.appendChild(document.createTextNode(' / '));
+                const segSpan = document.createElement('span');
+                segSpan.className = 'breadcrumb-link';
+                segSpan.textContent = p;
+                segSpan.addEventListener('click', () => loadTree(pathCopy));
+                bar.appendChild(segSpan);
             });
         }
 
@@ -951,7 +1018,7 @@
 
         async function loadBlob(filePath) {
             try {
-                const res = await fetch(`/api/blob?path=${encodeURIComponent(filePath)}`);
+                const res = await apiFetch(`/api/blob?path=${encodeURIComponent(filePath)}`);
                 const data = await res.json();
                 if (data.content !== undefined) {
                     currentBlobData = data;
@@ -1019,35 +1086,68 @@
 
         async function loadCommits() {
             try {
-                const res = await fetch('/api/commits');
+                const res = await apiFetch('/api/commits');
                 const data = await res.json();
                 const list = document.getElementById('commitList');
                 list.innerHTML = '';
                 if (!data.commits || data.commits.length === 0) {
-                    list.innerHTML = '<div style="padding: 2rem; text-align: center;">No commits found</div>';
+                    const emptyDiv = document.createElement('div');
+                    emptyDiv.style.padding = '2rem';
+                    emptyDiv.style.textAlign = 'center';
+                    emptyDiv.textContent = 'No commits found';
+                    list.appendChild(emptyDiv);
                     return;
                 }
                 data.commits.forEach(c => {
                     const div = document.createElement('div');
                     div.className = 'commit-item';
-                    div.innerHTML = `
-                        <div>
-                            <div class="commit-title">${c.message || 'No commit message'}</div>
-                            <div class="commit-meta">${c.author || 'Author'} &bull; ${c.date || ''}</div>
-                        </div>
-                        <div style="display: flex; gap: 0.5rem; align-items: center;">
-                            <span class="commit-sha">${c.hash ? c.hash.substring(0, 10) : ''}</span>
-                            <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="viewCommitDiff('${c.hash}')">Myers Diff</button>
-                        </div>
-                    `;
+
+                    const left = document.createElement('div');
+                    const title = document.createElement('div');
+                    title.className = 'commit-title';
+                    title.textContent = c.message || 'No commit message';
+                    const meta = document.createElement('div');
+                    meta.className = 'commit-meta';
+                    meta.textContent = `${c.author || 'Author'} \u2022 ${c.date || ''}`;
+                    left.appendChild(title);
+                    left.appendChild(meta);
+
+                    const right = document.createElement('div');
+                    right.style.display = 'flex';
+                    right.style.gap = '0.5rem';
+                    right.style.alignItems = 'center';
+
+                    const shaSpan = document.createElement('span');
+                    shaSpan.className = 'commit-sha';
+                    shaSpan.textContent = c.hash ? String(c.hash).substring(0, 10) : '';
+
+                    const diffBtn = document.createElement('button');
+                    diffBtn.className = 'btn';
+                    diffBtn.style.padding = '0.2rem 0.5rem';
+                    diffBtn.style.fontSize = '0.75rem';
+                    diffBtn.textContent = 'Myers Diff';
+                    diffBtn.addEventListener('click', () => viewCommitDiff(c.hash || ''));
+
+                    right.appendChild(shaSpan);
+                    right.appendChild(diffBtn);
+                    div.appendChild(left);
+                    div.appendChild(right);
                     list.appendChild(div);
                 });
 
                 if (data.commits[0]) {
-                    document.getElementById('latestCommitHeader').innerHTML = `
-                        <strong>${data.commits[0].author || 'Author'}</strong>: ${data.commits[0].message || ''}
-                        <span class="commit-sha" style="margin-left: 0.5rem;">${data.commits[0].hash.substring(0, 7)}</span>
-                    `;
+                    const latest = data.commits[0];
+                    const hdr = document.getElementById('latestCommitHeader');
+                    hdr.innerHTML = '';
+                    const authorEl = document.createElement('strong');
+                    authorEl.textContent = latest.author || 'Author';
+                    hdr.appendChild(authorEl);
+                    hdr.appendChild(document.createTextNode(`: ${latest.message || ''} `));
+                    const shaEl = document.createElement('span');
+                    shaEl.className = 'commit-sha';
+                    shaEl.style.marginLeft = '0.5rem';
+                    shaEl.textContent = latest.hash ? String(latest.hash).substring(0, 7) : '';
+                    hdr.appendChild(shaEl);
                 }
             } catch (e) {
                 console.error(e);
@@ -1056,12 +1156,12 @@
 
         async function viewCommitDiff(hash) {
             try {
-                const res = await fetch(`/api/commit?hash=${hash}`);
+                const res = await apiFetch(`/api/commit?hash=${encodeURIComponent(hash)}`);
                 const data = await res.json();
                 const box = document.getElementById('diffViewerBox');
                 const content = document.getElementById('diffViewerContent');
                 box.style.display = 'block';
-                document.getElementById('diffViewerTitle').textContent = `Commit Myers Diff: ${hash.substring(0, 10)}`;
+                document.getElementById('diffViewerTitle').textContent = `Commit Myers Diff: ${String(hash).substring(0, 10)}`;
 
                 let formatted = '';
                 const lines = (data.output || '').split('\n');
@@ -1087,13 +1187,9 @@
             document.getElementById('diffViewerBox').style.display = 'none';
         }
 
-        function escapeHtml(str) {
-            return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        }
-
         async function fetchState() {
             try {
-                const res = await fetch('/api/state');
+                const res = await apiFetch('/api/state');
                 const state = await res.json();
                 repoStateCache = state;
                 currentDim = state.active_dimension;
@@ -1120,17 +1216,45 @@
                         ? state.territory.claims.claims
                         : (Array.isArray(state.territory.claims) ? state.territory.claims : []))
                     : [];
-                document.getElementById('territoryClaimsList').innerHTML = rawClaims.length > 0
-                    ? rawClaims.map(c => {
-                        const path = c.path_pattern || c.path || c;
-                        const holder = c.agent_id ? ` by <strong>${c.agent_id}</strong>` : '';
-                        const dim = c.dimension ? ` in <code>${c.dimension}</code>` : '';
-                        return `<div style="display:flex; justify-content:space-between; align-items:center; padding: 0.3rem 0; border-bottom: 1px solid var(--border);">
-                            <span>🔒 <code>${path}</code>${holder}${dim}</span>
-                            <button class="btn" style="padding: 0.15rem 0.5rem; font-size: 0.72rem;" onclick="runCmd('yield ${path}')">Yield</button>
-                        </div>`;
-                    }).join('')
-                    : 'No active file claims.';
+                const claimsContainer = document.getElementById('territoryClaimsList');
+                claimsContainer.innerHTML = '';
+                if (rawClaims.length > 0) {
+                    rawClaims.forEach(c => {
+                        const path = String(c.path_pattern || c.path_glob || c.path || c);
+                        const row = document.createElement('div');
+                        row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; padding: 0.3rem 0; border-bottom: 1px solid var(--border);';
+
+                        const labelSpan = document.createElement('span');
+                        labelSpan.appendChild(document.createTextNode('🔒 '));
+                        const codePath = document.createElement('code');
+                        codePath.textContent = path;
+                        labelSpan.appendChild(codePath);
+                        if (c.agent_id) {
+                            labelSpan.appendChild(document.createTextNode(' by '));
+                            const strongHolder = document.createElement('strong');
+                            strongHolder.textContent = String(c.agent_id);
+                            labelSpan.appendChild(strongHolder);
+                        }
+                        if (c.dimension) {
+                            labelSpan.appendChild(document.createTextNode(' in '));
+                            const codeDim = document.createElement('code');
+                            codeDim.textContent = String(c.dimension);
+                            labelSpan.appendChild(codeDim);
+                        }
+
+                        const yieldBtn = document.createElement('button');
+                        yieldBtn.className = 'btn';
+                        yieldBtn.style.cssText = 'padding: 0.15rem 0.5rem; font-size: 0.72rem;';
+                        yieldBtn.textContent = 'Yield';
+                        yieldBtn.addEventListener('click', () => runCmd(`yield ${quoteArg(path)}`));
+
+                        row.appendChild(labelSpan);
+                        row.appendChild(yieldBtn);
+                        claimsContainer.appendChild(row);
+                    });
+                } else {
+                    claimsContainer.textContent = 'No active file claims.';
+                }
 
                 // Territory Fences
                 const rawFences = state.territory && state.territory.fences
@@ -1138,40 +1262,99 @@
                         ? state.territory.fences.fences
                         : (Array.isArray(state.territory.fences) ? state.territory.fences : []))
                     : [];
-                document.getElementById('territoryFencesList').innerHTML = rawFences.length > 0
-                    ? rawFences.map(f => {
-                        const path = f.path_pattern || f.path || f;
-                        const owner = f.owner_dimension ? ` (owner: <code>${f.owner_dimension}</code>)` : '';
-                        return `<div style="display:flex; justify-content:space-between; align-items:center; padding: 0.3rem 0; border-bottom: 1px solid var(--border);">
-                            <span>🚧 <code>${path}</code>${owner}</span>
-                            <button class="btn" style="padding: 0.15rem 0.5rem; font-size: 0.72rem;" onclick="runCmd('fence --unfence ${path}')">Unfence</button>
-                        </div>`;
-                    }).join('')
-                    : 'No active boundary fences.';
+                const fencesContainer = document.getElementById('territoryFencesList');
+                fencesContainer.innerHTML = '';
+                if (rawFences.length > 0) {
+                    rawFences.forEach(f => {
+                        const path = String(f.path_pattern || f.path_glob || f.path || f);
+                        const row = document.createElement('div');
+                        row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; padding: 0.3rem 0; border-bottom: 1px solid var(--border);';
+
+                        const labelSpan = document.createElement('span');
+                        labelSpan.appendChild(document.createTextNode('🚧 '));
+                        const codePath = document.createElement('code');
+                        codePath.textContent = path;
+                        labelSpan.appendChild(codePath);
+                        if (f.owner_dimension) {
+                            labelSpan.appendChild(document.createTextNode(' (owner: '));
+                            const codeOwner = document.createElement('code');
+                            codeOwner.textContent = String(f.owner_dimension);
+                            labelSpan.appendChild(codeOwner);
+                            labelSpan.appendChild(document.createTextNode(')'));
+                        }
+
+                        const unfenceBtn = document.createElement('button');
+                        unfenceBtn.className = 'btn';
+                        unfenceBtn.style.cssText = 'padding: 0.15rem 0.5rem; font-size: 0.72rem;';
+                        unfenceBtn.textContent = 'Unfence';
+                        unfenceBtn.addEventListener('click', () => runCmd(`fence --unfence ${quoteArg(path)}`));
+
+                        row.appendChild(labelSpan);
+                        row.appendChild(unfenceBtn);
+                        fencesContainer.appendChild(row);
+                    });
+                } else {
+                    fencesContainer.textContent = 'No active boundary fences.';
+                }
 
                 // Agents
                 const fleetBox = document.getElementById('agentFleetBox');
+                fleetBox.innerHTML = '';
                 if (state.agents && state.agents.length > 0) {
-                    fleetBox.innerHTML = state.agents.map(a => {
-                        const agentId = a.id || a.name || a.agent_type || 'agent';
-                        const agentType = a.agent_type || a.kind || 'ai';
-                        const agentDim = a.dimension || 'mainline';
-                        return `
-                        <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.6rem 0; border-bottom: 1px solid var(--border);">
-                            <div>
-                                <span>🤖 <strong>${agentId}</strong> <span class="repo-badge">${agentType}</span></span>
-                                <div style="color: var(--text-muted); font-size: 0.8rem; margin-top: 0.2rem;">Dimension: <code>${agentDim}</code></div>
-                            </div>
-                            <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
-                                <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="runCmd('agent info ${agentId}')">Info</button>
-                                <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="promptAssignAgent('${agentId}')">Assign Dim</button>
-                                <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="runCmd('agent read ${agentId}')">Mailbox</button>
-                                <button class="btn" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="runCmd('heartbeat ${agentId}')">Heartbeat</button>
-                            </div>
-                        </div>
-                    `}).join('');
+                    state.agents.forEach(a => {
+                        const agentId = String(a.id || a.name || a.agent_type || 'agent');
+                        const agentType = String(a.agent_type || a.kind || 'ai');
+                        const agentDim = String(a.dimension || a.assigned_dimension || 'mainline');
+
+                        const row = document.createElement('div');
+                        row.style.cssText = 'display: flex; justify-content: space-between; align-items: center; padding: 0.6rem 0; border-bottom: 1px solid var(--border);';
+
+                        const infoCol = document.createElement('div');
+                        const titleSpan = document.createElement('span');
+                        titleSpan.appendChild(document.createTextNode('🤖 '));
+                        const strongName = document.createElement('strong');
+                        strongName.textContent = agentId;
+                        titleSpan.appendChild(strongName);
+                        titleSpan.appendChild(document.createTextNode(' '));
+                        const badge = document.createElement('span');
+                        badge.className = 'repo-badge';
+                        badge.textContent = agentType;
+                        titleSpan.appendChild(badge);
+                        infoCol.appendChild(titleSpan);
+
+                        const dimRow = document.createElement('div');
+                        dimRow.style.cssText = 'color: var(--text-muted); font-size: 0.8rem; margin-top: 0.2rem;';
+                        dimRow.appendChild(document.createTextNode('Dimension: '));
+                        const dimCode = document.createElement('code');
+                        dimCode.textContent = agentDim;
+                        dimRow.appendChild(dimCode);
+                        infoCol.appendChild(dimRow);
+
+                        const actionsCol = document.createElement('div');
+                        actionsCol.style.cssText = 'display: flex; gap: 0.5rem; flex-wrap: wrap;';
+
+                        const makeBtn = (label, handler) => {
+                            const b = document.createElement('button');
+                            b.className = 'btn';
+                            b.style.cssText = 'padding: 0.2rem 0.5rem; font-size: 0.75rem;';
+                            b.textContent = label;
+                            b.addEventListener('click', handler);
+                            return b;
+                        };
+                        actionsCol.appendChild(makeBtn('Info', () => runCmd(`agent info ${quoteArg(agentId)}`)));
+                        actionsCol.appendChild(makeBtn('Assign Dim', () => promptAssignAgent(agentId)));
+                        actionsCol.appendChild(makeBtn('Mailbox', () => runCmd(`agent read ${quoteArg(agentId)}`)));
+                        actionsCol.appendChild(makeBtn('Heartbeat', () => runCmd(`heartbeat ${quoteArg(agentId)}`)));
+
+                        row.appendChild(infoCol);
+                        row.appendChild(actionsCol);
+                        fleetBox.appendChild(row);
+                    });
                 } else {
-                    fleetBox.innerHTML = '<div style="color: var(--text-muted); padding: 1rem 0;">No agents registered. Click "+ Register Agent" to recruit an AI agent.</div>';
+                    const emptyDiv = document.createElement('div');
+                    emptyDiv.style.cssText = 'color: var(--text-muted); padding: 1rem 0;';
+                    emptyDiv.textContent = 'No agents registered. Click "+ Register Agent" to recruit an AI agent.';
+                    fleetBox.appendChild(emptyDiv);
                 }
 
                 // Cronos
@@ -1197,7 +1380,7 @@
             const box = document.getElementById('radarLiveOutput');
             if (!box) return;
             try {
-                const res = await fetch('/api/radar');
+                const res = await apiFetch('/api/radar');
                 const data = await res.json();
                 box.textContent = [
                     "=== 📡 RADAR HOT ZONES ===",
@@ -1257,7 +1440,7 @@
 
             // 1. Fetch metadata JSON for stats
             try {
-                const jsonRes = await fetch(`/api/timeline?format=json${dimQuery}`);
+                const jsonRes = await apiFetch(`/api/timeline?format=json${dimQuery}`);
                 timelineGraphData = await jsonRes.json();
 
                 if (timelineGraphData && timelineGraphData.dimensions) {
@@ -1284,7 +1467,7 @@
             // 2. Fetch specific format according to currentTimelineMode
             try {
                 if (currentTimelineMode === 'svg') {
-                    const svgRes = await fetch(`/api/timeline?format=svg${dimQuery}`);
+                    const svgRes = await apiFetch(`/api/timeline?format=svg${dimQuery}`);
                     const svgText = await svgRes.text();
                     const container = document.getElementById('timelineSvgContent');
                     container.innerHTML = svgText;
@@ -1309,11 +1492,11 @@
                         });
                     }
                 } else if (currentTimelineMode === 'ascii') {
-                    const asciiRes = await fetch(`/api/timeline?format=ascii${dimQuery}`);
+                    const asciiRes = await apiFetch(`/api/timeline?format=ascii${dimQuery}`);
                     const text = await asciiRes.text();
                     document.getElementById('timelineAsciiContent').textContent = text;
                 } else if (currentTimelineMode === 'ancestry') {
-                    const ancRes = await fetch(`/api/timeline?format=ancestry${dimQuery}`);
+                    const ancRes = await apiFetch(`/api/timeline?format=ancestry${dimQuery}`);
                     const text = await ancRes.text();
                     document.getElementById('timelineAncestryContent').textContent = text;
                 } else if (currentTimelineMode === 'json') {
@@ -1368,7 +1551,7 @@
             document.getElementById('termStatus').textContent = 'RUNNING...';
 
             try {
-                const res = await fetch('/api/exec', {
+                const res = await apiFetch('/api/exec', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ command: cmd })
@@ -1542,6 +1725,40 @@
             setTimeout(() => { btn.textContent = orig; }, 1500);
         }
 
+        function sanitizeLinkUrl(rawUrl) {
+            if (!rawUrl) return null;
+            const decoded = rawUrl
+                .replace(/&amp;/g, '&')
+                .replace(/&#039;/g, "'")
+                .replace(/&quot;/g, '"')
+                .trim();
+            if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
+            const lower = decoded.toLowerCase();
+            if (lower.startsWith('http://') || lower.startsWith('https://') || decoded.startsWith('/') || decoded.startsWith('#')) {
+                return escapeHtml(decoded);
+            }
+            return null;
+        }
+
+        function sanitizeImageUrl(rawUrl) {
+            if (!rawUrl) return null;
+            const decoded = rawUrl
+                .replace(/&amp;/g, '&')
+                .replace(/&#039;/g, "'")
+                .replace(/&quot;/g, '"')
+                .trim();
+            if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
+            const lower = decoded.toLowerCase();
+            if (lower.startsWith('http://') || lower.startsWith('https://') || decoded.startsWith('/')) {
+                return escapeHtml(decoded);
+            }
+            // Allow clean relative paths with no scheme prefix (e.g. docs/assets/logo.png)
+            if (!/^[a-z][a-z0-9+.-]*:/i.test(decoded) && !decoded.startsWith('//')) {
+                return escapeHtml('/' + decoded.replace(/^\.\//, ''));
+            }
+            return null;
+        }
+
         function parseInline(str) {
             if (!str) return '';
 
@@ -1552,33 +1769,27 @@
                 return id;
             }
 
-            // 0. Preserve allowed HTML tags before escaping (p, div, img, a, span)
-            let s = str.replace(/<\/?(?:p|div|img|span|a|b|i|strong|em|br|hr)(?:\s+[^>]*?)?\/?>/gi, (match) => {
-                let fixed = match.replace(/src=["']([^"']+)["']/i, (m, srcVal) => {
-                    let c = srcVal.trim();
-                    if (!c.startsWith('http') && !c.startsWith('/') && !c.startsWith('data:')) {
-                        c = '/' + c;
-                    }
-                    return `src="${c}"`;
-                });
-                return stash(fixed);
-            });
-
-            s = escapeHtml(s);
+            // Strictly escape ALL raw HTML first (no untrusted HTML passthrough)
+            let s = escapeHtml(str);
 
             // 1. Inline code: `code`
             s = s.replace(/`([^`]+)`/g, (match, code) => stash(`<code>${code}</code>`));
 
             // 2. Images inside links (Shields.io badges): [![alt](img)](url)
             s = s.replace(/\[!\[(.*?)\]\((.*?)\)\]\((.*?)\)/g, (match, alt, imgUrl, linkUrl) => {
-                return stash(`<a href="${linkUrl}" target="_blank" rel="noopener noreferrer"><img alt="${alt}" src="${imgUrl}" /></a>`);
+                const safeImg = sanitizeImageUrl(imgUrl);
+                const safeLink = sanitizeLinkUrl(linkUrl);
+                if (!safeImg || !safeLink) {
+                    return alt || '';
+                }
+                return stash(`<a href="${safeLink}" target="_blank" rel="noopener noreferrer"><img alt="${alt}" src="${safeImg}" /></a>`);
             });
 
             // 3. Images: ![alt](url)
             s = s.replace(/!\[(.*?)\]\((.*?)\)/g, (match, alt, src) => {
-                let cleanSrc = src.trim();
-                if (!cleanSrc.startsWith('http://') && !cleanSrc.startsWith('https://') && !cleanSrc.startsWith('data:') && !cleanSrc.startsWith('/')) {
-                    cleanSrc = '/' + cleanSrc;
+                const cleanSrc = sanitizeImageUrl(src);
+                if (!cleanSrc) {
+                    return alt || '';
                 }
                 const isLogo = alt.toLowerCase().includes('logo') || alt.toLowerCase().includes('icon');
                 const imgStyle = isLogo
@@ -1589,7 +1800,11 @@
 
             // 4. Standard links: [text](url)
             s = s.replace(/\[(.*?)\]\((.*?)\)/g, (match, text, url) => {
-                return stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>`);
+                const safeUrl = sanitizeLinkUrl(url);
+                if (!safeUrl) {
+                    return text;
+                }
+                return stash(`<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${text}</a>`);
             });
 
             // 5. Bold + Italic: ***text***
@@ -1833,7 +2048,7 @@
                 const replacement = `
                     <div class="code-block-wrapper">
                         <div class="code-block-header">
-                            <span>${item.lang}</span>
+                            <span>${escapeHtml(item.lang)}</span>
                             <button class="code-copy-btn" onclick="copySnippet(this)">Copy</button>
                         </div>
                         <pre><code>${escaped}</code></pre>

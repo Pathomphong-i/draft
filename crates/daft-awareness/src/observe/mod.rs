@@ -1,18 +1,47 @@
 use crate::error::AwarenessError;
+use crate::fs_util::{is_regular_file_modified, metadata_mtime, stream_hash_file_as_blob};
+use daft_core::cas::{ObjectId, ObjectStore};
 use daft_core::diff::tree::flatten_tree;
 use daft_core::diff::unified::generate_file_patch;
 use daft_core::diff::FilePatch;
 use daft_core::graph::{walk_commits, StoreCommitGraph};
 use daft_core::history::LogEntry;
+use daft_core::index::{IndexEntry, Stage};
 use daft_core::object::Commit;
-use daft_core::Repository;
+use daft_core::{DaftError, Repository};
 use daft_dimension::DimensionRepository;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use walkdir::WalkDir;
+
+/// Lazy representation of a file in a dimension's virtual projection.
+///
+/// Unchanged tracked files remain `CasBlob(oid)` without ever decompressing or reading
+/// file contents until a caller actually needs the raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VirtualFileEntry {
+    CasBlob(ObjectId),
+    WorktreeFile { path: PathBuf, oid: ObjectId },
+}
+
+impl VirtualFileEntry {
+    pub(crate) fn oid(&self) -> ObjectId {
+        match self {
+            Self::CasBlob(oid) => *oid,
+            Self::WorktreeFile { oid, .. } => *oid,
+        }
+    }
+
+    pub(crate) fn read_bytes(&self, cas: &ObjectStore) -> Result<Vec<u8>, AwarenessError> {
+        match self {
+            Self::CasBlob(oid) => Ok(cas.read_raw(oid)?.data),
+            Self::WorktreeFile { path, .. } => Ok(fs::read(path)?),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DimensionStatusReport {
@@ -37,41 +66,54 @@ impl ObserveSubsystem {
         Self { repo }
     }
 
-    /// Validates if dimension exists or is mainline.
+    /// Validates dimension identifier safety and ensures the dimension exists (or is mainline).
     fn ensure_dimension_exists(&self, dimension: &str) -> Result<(), AwarenessError> {
+        daft_dimension::validate_dimension_name(dimension)?;
         if dimension == "mainline" {
             return Ok(());
         }
         let dim_dir = self.repo.dft_dir().join("dimensions").join(dimension);
-        if !dim_dir.exists() {
-            return Err(AwarenessError::DimensionNotFound(dimension.to_string()));
+        match fs::symlink_metadata(&dim_dir) {
+            Ok(meta) if meta.file_type().is_dir() => Ok(()),
+            _ => Err(AwarenessError::DimensionNotFound(dimension.to_string())),
         }
-        Ok(())
     }
 
     /// Non-destructively reads file content in target dimension using 3-tier fallback.
+    ///
+    /// Strictly enforces worktree path containment via `daft_core::safe_resolve_worktree_path`
+    /// and refuses symlink traversal or leaf symlinks.
     pub fn cat_file(&self, dimension: &str, path: &Path) -> Result<Vec<u8>, AwarenessError> {
         self.ensure_dimension_exists(dimension)?;
 
-        let rel_path_str = path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_start_matches("./")
-            .to_string();
-
         let dim_repo = DimensionRepository::for_dimension(Arc::clone(&self.repo), dimension)?;
+        let workdir = dim_repo.workdir();
 
-        // Tier 1: Dedicated Workspace
-        let ws_file = dim_repo.workdir().join(path);
-        if ws_file.is_file() {
-            if let Ok(bytes) = fs::read(&ws_file) {
-                return Ok(bytes);
+        // Enforce path confinement (rejects absolute paths outside workdir, `..`, `.dft`, symlink ancestors)
+        let (rel_path_str, ws_file) = daft_core::safe_resolve_worktree_path(workdir, path)?;
+
+        // Tier 1: Dedicated Workspace (never follow leaf symlinks)
+        if workdir != self.repo.dft_dir() {
+            if let Ok(meta) = fs::symlink_metadata(&ws_file) {
+                if meta.file_type().is_symlink() {
+                    return Err(AwarenessError::Core(DaftError::Config(format!(
+                        "Refusing to read symbolic link '{}'",
+                        path.display()
+                    ))));
+                }
+                if meta.file_type().is_file() {
+                    return Ok(fs::read(&ws_file)?);
+                }
             }
         }
 
         // Tier 2: Staging Index
         if let Ok(index) = dim_repo.index() {
-            if let Some(entry) = index.entries().iter().find(|e| e.path == rel_path_str) {
+            if let Some(entry) = index
+                .entries()
+                .iter()
+                .find(|e| e.stage() == Stage::Normal && e.path == rel_path_str)
+            {
                 if let Ok(raw) = self.repo.cas().read_raw(&entry.oid) {
                     return Ok(raw.data);
                 }
@@ -118,10 +160,15 @@ impl ObserveSubsystem {
             }
         }
 
+        let index_file_mtime = fs::metadata(dim_repo.index_path())
+            .ok()
+            .map(|m| metadata_mtime(&m));
         let index = dim_repo.index().unwrap_or_default();
-        let mut index_entries = BTreeMap::new();
+        let mut index_entries: BTreeMap<String, &IndexEntry> = BTreeMap::new();
         for entry in index.entries() {
-            index_entries.insert(entry.path.clone(), entry);
+            if entry.stage() == Stage::Normal {
+                index_entries.insert(entry.path.clone(), entry);
+            }
         }
 
         let mut staged_added = Vec::new();
@@ -147,13 +194,13 @@ impl ObserveSubsystem {
             }
         }
 
-        // Unstaged changes: workspace vs index
+        // Unstaged changes: workspace vs index (with mtime stat-cache + streaming hash)
         let mut unstaged_modified = Vec::new();
         let mut unstaged_deleted = Vec::new();
         let mut untracked = Vec::new();
 
         let workdir = dim_repo.workdir();
-        if workdir.exists() {
+        if workdir != self.repo.dft_dir() && workdir.exists() {
             let ignore = daft_core::worktree::DaftIgnore::load_from_workdir(workdir);
             for entry in WalkDir::new(workdir)
                 .into_iter()
@@ -167,16 +214,16 @@ impl ObserveSubsystem {
                             continue;
                         }
                         if let Some(idx_entry) = index_entries.get(&rel_str) {
-                            // Check file size or modification
                             if let Ok(meta) = entry.metadata() {
-                                if meta.len() != idx_entry.file_size as u64 {
+                                if is_regular_file_modified(
+                                    entry.path(),
+                                    &meta,
+                                    idx_entry,
+                                    index_file_mtime,
+                                )
+                                .unwrap_or(false)
+                                {
                                     unstaged_modified.push(PathBuf::from(&rel_str));
-                                } else if let Ok(data) = fs::read(entry.path()) {
-                                    let current_oid =
-                                        daft_core::cas::RawObject::blob(data).compute_id();
-                                    if current_oid != idx_entry.oid {
-                                        unstaged_modified.push(PathBuf::from(&rel_str));
-                                    }
                                 }
                             }
                         } else {
@@ -188,7 +235,7 @@ impl ObserveSubsystem {
 
             for path in index_entries.keys() {
                 let p = workdir.join(path);
-                if !p.exists() {
+                if fs::symlink_metadata(&p).is_err() {
                     unstaged_deleted.push(PathBuf::from(path));
                 }
             }
@@ -222,48 +269,156 @@ impl ObserveSubsystem {
         })
     }
 
-    /// Computes virtual files projection for a dimension (HEAD tree + Index + Workspace).
-    pub fn get_dimension_virtual_files(
-        &self,
-        dimension: &str,
-    ) -> Result<BTreeMap<String, Vec<u8>>, AwarenessError> {
-        self.ensure_dimension_exists(dimension)?;
+    /// Detects when `HEAD` was advanced directly via plumbing (`DimensionRepository::set_head`)
+    /// without updating the staging index or workspace, leaving `index` frozen at an ancestor tree
+    /// of `HEAD` while `HEAD` was written at or after `index`.
+    fn is_index_stale_behind_head(
+        cas: &ObjectStore,
+        dim_repo: &DimensionRepository,
+        head_oid: ObjectId,
+        head_tree: &BTreeMap<String, ObjectId>,
+        index_map: &BTreeMap<String, &IndexEntry>,
+    ) -> bool {
+        // Fast path: index already matches HEAD tree
+        if index_map.len() == head_tree.len()
+            && index_map
+                .iter()
+                .all(|(p, e)| head_tree.get(p) == Some(&e.oid))
+        {
+            return false;
+        }
 
-        let mut files = BTreeMap::new();
-        let dim_repo = DimensionRepository::for_dimension(Arc::clone(&self.repo), dimension)?;
+        // If index was written strictly after HEAD, the user intentionally staged changes
+        let head_mtime = fs::metadata(dim_repo.head_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let index_mtime = fs::metadata(dim_repo.index_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if let (Some(hm), Some(im)) = (head_mtime, index_mtime) {
+            if hm < im {
+                return false;
+            }
+        }
 
-        // 1. HEAD tree
-        if let Some(head_oid) = dim_repo.head_commit() {
-            if let Ok(raw) = self.repo.cas().read_raw(&head_oid) {
+        // Check whether index matches the exact tree of a strict ancestor of HEAD (bounded BFS)
+        const MAX_ANCESTORS: usize = 32;
+        let mut visited: HashSet<ObjectId> = HashSet::new();
+        let mut queue: VecDeque<ObjectId> = VecDeque::new();
+        visited.insert(head_oid);
+
+        if let Ok(raw) = cas.read_raw(&head_oid) {
+            if let Ok(commit) = Commit::deserialize(&raw.data) {
+                for parent in commit.parents {
+                    if visited.insert(parent) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+        }
+
+        let mut checked = 0usize;
+        while let Some(anc_oid) = queue.pop_front() {
+            if checked >= MAX_ANCESTORS {
+                break;
+            }
+            checked += 1;
+
+            if let Ok(raw) = cas.read_raw(&anc_oid) {
                 if let Ok(commit) = Commit::deserialize(&raw.data) {
-                    let mut head_entries = BTreeMap::new();
-                    let _ = flatten_tree(
-                        self.repo.cas().as_ref(),
-                        &commit.tree,
-                        "",
-                        &mut head_entries,
-                    );
-                    for (path, (_mode, oid)) in head_entries {
-                        if let Ok(blob_raw) = self.repo.cas().read_raw(&oid) {
-                            files.insert(path, blob_raw.data);
+                    let mut anc_entries = BTreeMap::new();
+                    if flatten_tree(cas, &commit.tree, "", &mut anc_entries).is_ok()
+                        && anc_entries.len() == index_map.len()
+                        && anc_entries
+                            .iter()
+                            .all(|(p, (_, oid))| index_map.get(p).map(|e| e.oid) == Some(*oid))
+                    {
+                        return true;
+                    }
+                    for parent in commit.parents {
+                        if visited.insert(parent) {
+                            queue.push_back(parent);
                         }
                     }
                 }
             }
         }
 
-        // 2. Index overlay
-        if let Ok(index) = dim_repo.index() {
-            for entry in index.entries() {
-                if let Ok(blob_raw) = self.repo.cas().read_raw(&entry.oid) {
-                    files.insert(entry.path.clone(), blob_raw.data);
+        false
+    }
+
+    /// Computes a lazy virtual projection (`path -> VirtualFileEntry`) for a dimension.
+    ///
+    /// Accurately reconciles HEAD tree, staging index (including staged additions, modifications,
+    /// and deletions), and working tree delta (including unstaged modifications, unstaged deletions,
+    /// and untracked files) without loading unchanged blobs into memory.
+    pub(crate) fn get_dimension_virtual_entries(
+        &self,
+        dimension: &str,
+    ) -> Result<BTreeMap<String, VirtualFileEntry>, AwarenessError> {
+        self.ensure_dimension_exists(dimension)?;
+
+        let dim_repo = DimensionRepository::for_dimension(Arc::clone(&self.repo), dimension)?;
+
+        // 1. Flatten HEAD tree OIDs (no blob reads)
+        let head_oid = dim_repo.head_commit();
+        let mut head_tree: BTreeMap<String, ObjectId> = BTreeMap::new();
+        if let Some(oid) = head_oid {
+            if let Ok(raw) = self.repo.cas().read_raw(&oid) {
+                if let Ok(commit) = Commit::deserialize(&raw.data) {
+                    let mut flattened = BTreeMap::new();
+                    let _ =
+                        flatten_tree(self.repo.cas().as_ref(), &commit.tree, "", &mut flattened);
+                    for (path, (_mode, blob_oid)) in flattened {
+                        head_tree.insert(path, blob_oid);
+                    }
                 }
             }
         }
 
-        // 3. Workspace overlay
+        // 2. Read staging index (Stage::Normal entries)
+        let index_exists = dim_repo.index_path().exists();
+        let index_file_mtime = fs::metadata(dim_repo.index_path())
+            .ok()
+            .map(|m| metadata_mtime(&m));
+        let index = dim_repo.index().unwrap_or_default();
+        let mut index_map: BTreeMap<String, &IndexEntry> = BTreeMap::new();
+        for entry in index.entries() {
+            if entry.stage() == Stage::Normal {
+                index_map.insert(entry.path.clone(), entry);
+            }
+        }
+
+        let stale_index = if index_exists {
+            head_oid.is_some_and(|h_oid| {
+                Self::is_index_stale_behind_head(
+                    self.repo.cas().as_ref(),
+                    &dim_repo,
+                    h_oid,
+                    &head_tree,
+                    &index_map,
+                )
+            })
+        } else {
+            false
+        };
+
+        // Start from index when present and current (honors staged additions, edits, AND deletions);
+        // otherwise start from HEAD tree.
+        let mut files: BTreeMap<String, VirtualFileEntry> = BTreeMap::new();
+        if !index_exists || stale_index {
+            for (path, oid) in &head_tree {
+                files.insert(path.clone(), VirtualFileEntry::CasBlob(*oid));
+            }
+        } else {
+            for (path, entry) in &index_map {
+                files.insert(path.clone(), VirtualFileEntry::CasBlob(entry.oid));
+            }
+        }
+
+        // 3. Apply working-tree delta relative to index (unstaged edits, deletions, untracked files)
         let workdir = dim_repo.workdir();
-        if workdir.exists() {
+        if workdir != self.repo.dft_dir() && workdir.exists() {
             let ignore = daft_core::worktree::DaftIgnore::load_from_workdir(workdir);
             for entry in WalkDir::new(workdir)
                 .into_iter()
@@ -276,14 +431,82 @@ impl ObserveSubsystem {
                         if ignore.is_ignored(&rel_str, false) {
                             continue;
                         }
-                        if let Ok(bytes) = fs::read(entry.path()) {
-                            files.insert(rel_str, bytes);
+
+                        if index_exists {
+                            if let Some(idx_entry) = index_map.get(&rel_str) {
+                                if let Ok(meta) = entry.metadata() {
+                                    if is_regular_file_modified(
+                                        entry.path(),
+                                        &meta,
+                                        idx_entry,
+                                        index_file_mtime,
+                                    )
+                                    .unwrap_or(false)
+                                    {
+                                        if let Ok(disk_oid) = stream_hash_file_as_blob(entry.path())
+                                        {
+                                            files.insert(
+                                                rel_str,
+                                                VirtualFileEntry::WorktreeFile {
+                                                    path: entry.path().to_path_buf(),
+                                                    oid: disk_oid,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if let Ok(disk_oid) = stream_hash_file_as_blob(entry.path()) {
+                                // Untracked file in workspace
+                                files.insert(
+                                    rel_str,
+                                    VirtualFileEntry::WorktreeFile {
+                                        path: entry.path().to_path_buf(),
+                                        oid: disk_oid,
+                                    },
+                                );
+                            }
+                        } else if let Ok(disk_oid) = stream_hash_file_as_blob(entry.path()) {
+                            // No index file exists yet; overlay workspace files onto HEAD
+                            if head_tree.get(&rel_str) != Some(&disk_oid) {
+                                files.insert(
+                                    rel_str,
+                                    VirtualFileEntry::WorktreeFile {
+                                        path: entry.path().to_path_buf(),
+                                        oid: disk_oid,
+                                    },
+                                );
+                            }
                         }
+                    }
+                }
+            }
+
+            // Honor unstaged deletions: tracked index entries removed from disk
+            if index_exists {
+                for path in index_map.keys() {
+                    if fs::symlink_metadata(workdir.join(path)).is_err() {
+                        files.remove(path);
                     }
                 }
             }
         }
 
+        Ok(files)
+    }
+
+    /// Computes virtual files projection for a dimension (HEAD tree + Index + Workspace).
+    pub fn get_dimension_virtual_files(
+        &self,
+        dimension: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, AwarenessError> {
+        let entries = self.get_dimension_virtual_entries(dimension)?;
+        let cas = self.repo.cas().as_ref();
+        let mut files = BTreeMap::new();
+        for (path, entry) in entries {
+            if let Ok(bytes) = entry.read_bytes(cas) {
+                files.insert(path, bytes);
+            }
+        }
         Ok(files)
     }
 
@@ -294,32 +517,55 @@ impl ObserveSubsystem {
         dim2: &str,
         path_filter: Option<&Path>,
     ) -> Result<Vec<FilePatch>, AwarenessError> {
-        let files1 = self.get_dimension_virtual_files(dim1)?;
-        let files2 = self.get_dimension_virtual_files(dim2)?;
+        let entries1 = self.get_dimension_virtual_entries(dim1)?;
+        let entries2 = self.get_dimension_virtual_entries(dim2)?;
+        let cas = self.repo.cas().as_ref();
 
-        let filter_str = path_filter.map(|p| p.to_string_lossy().replace('\\', "/"));
+        let filter_str = path_filter.map(|p| {
+            crate::territory::glob::normalize_glob(&p.to_string_lossy())
+                .trim_end_matches('/')
+                .to_string()
+        });
 
         let mut all_paths = BTreeSet::new();
-        all_paths.extend(files1.keys().cloned());
-        all_paths.extend(files2.keys().cloned());
+        all_paths.extend(entries1.keys().cloned());
+        all_paths.extend(entries2.keys().cloned());
 
         let mut patches = Vec::new();
         for path in all_paths {
             if let Some(ref filter) = filter_str {
-                if &path != filter && !path.starts_with(&format!("{}/", filter)) {
+                if !filter.is_empty()
+                    && filter != "."
+                    && &path != filter
+                    && !path.starts_with(&format!("{}/", filter))
+                {
                     continue;
                 }
             }
 
-            let d1 = files1.get(&path).map(|v| v.as_slice());
-            let d2 = files2.get(&path).map(|v| v.as_slice());
+            let e1 = entries1.get(&path);
+            let e2 = entries2.get(&path);
 
-            if d1 != d2 {
+            // Fast OID equality check: skip unchanged blobs without reading bytes
+            if e1.map(VirtualFileEntry::oid) == e2.map(VirtualFileEntry::oid) {
+                continue;
+            }
+
+            let b1 = match e1 {
+                Some(entry) => Some(entry.read_bytes(cas)?),
+                None => None,
+            };
+            let b2 = match e2 {
+                Some(entry) => Some(entry.read_bytes(cas)?),
+                None => None,
+            };
+
+            if b1 != b2 {
                 let patch = generate_file_patch(
-                    d1.map(|_| path.as_str()),
-                    d2.map(|_| path.as_str()),
-                    d1,
-                    d2,
+                    b1.as_ref().map(|_| path.as_str()),
+                    b2.as_ref().map(|_| path.as_str()),
+                    b1.as_deref(),
+                    b2.as_deref(),
                     3,
                 );
                 patches.push(patch);

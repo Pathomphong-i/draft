@@ -11,6 +11,8 @@ struct IgnoreRule {
     dir_only: bool,
     anchored: bool,
     has_slash: bool,
+    has_wildcard: bool,
+    suffix_literal: Option<String>,
 }
 
 impl IgnoreRule {
@@ -44,6 +46,17 @@ impl IgnoreRule {
         }
 
         let has_slash = clean_pat.contains('/');
+        let has_wildcard = clean_pat.contains(['*', '?', '[']);
+        let suffix_literal = if !has_slash && clean_pat.starts_with('*') {
+            let rest = &clean_pat[1..];
+            if !rest.is_empty() && !rest.contains(['*', '?', '[']) {
+                Some(rest.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Some(Self {
             pattern: clean_pat,
@@ -51,7 +64,20 @@ impl IgnoreRule {
             dir_only,
             anchored,
             has_slash,
+            has_wildcard,
+            suffix_literal,
         })
+    }
+
+    #[inline]
+    fn match_target(&self, target: &str) -> bool {
+        if !self.has_wildcard {
+            return self.pattern == target;
+        }
+        if let Some(ref suffix) = self.suffix_literal {
+            return target.ends_with(suffix.as_str());
+        }
+        glob_match(&self.pattern, target)
     }
 
     fn matches(&self, rel_path: &str, is_dir: bool) -> bool {
@@ -60,7 +86,7 @@ impl IgnoreRule {
         }
 
         if self.anchored {
-            return glob_match(&self.pattern, rel_path);
+            return self.match_target(rel_path);
         }
 
         if let Some(suffix_pat) = self.pattern.strip_prefix("**/") {
@@ -76,10 +102,10 @@ impl IgnoreRule {
         }
 
         if self.has_slash {
-            glob_match(&self.pattern, rel_path)
+            self.match_target(rel_path)
         } else {
             let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
-            glob_match(&self.pattern, basename)
+            self.match_target(basename)
         }
     }
 }
@@ -339,9 +365,16 @@ impl DaftIgnore {
         }
 
         if let Ok(rel) = entry.path().strip_prefix(workdir) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if !rel_str.is_empty() {
-                return self.is_ignored(&rel_str, is_dir);
+            let rel_str = rel.to_string_lossy();
+            let rel_clean = if rel_str.contains('\\') {
+                std::borrow::Cow::Owned(rel_str.replace('\\', "/"))
+            } else {
+                rel_str
+            };
+            if !rel_clean.is_empty() {
+                // Ancestor directories have already been checked & approved by `WalkDir::filter_entry`,
+                // so evaluate rules directly on this entry without repeating ancestor filesystem probes.
+                return self.is_entry_ignored(&rel_clean, is_dir);
             }
         }
 
@@ -350,6 +383,18 @@ impl DaftIgnore {
         }
 
         false
+    }
+
+    /// Evaluates ignore rules for a single path whose ancestor directories are already known
+    /// not to be ignored (fast path for top-down `WalkDir::filter_entry` traversals).
+    fn is_entry_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
+        let mut matched = false;
+        for rule in &self.rules {
+            if rule.matches(rel_path, is_dir) {
+                matched = !rule.negated;
+            }
+        }
+        matched
     }
 
     /// Evaluates whether a repository-relative path is ignored.
@@ -407,76 +452,33 @@ impl DaftIgnore {
     }
 }
 
-/// Fast glob matcher supporting `*`, `**`, `?`, and `[...]` character classes.
+/// Fast O(P*T) DP glob matcher supporting `*`, `**`, `**/`, `?`, and `[...]` character classes
+/// without exponential backtracking.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p_chars: Vec<char> = pattern.chars().collect();
     let t_chars: Vec<char> = text.chars().collect();
     glob_match_slice(&p_chars, &t_chars)
 }
 
-fn glob_match_slice(pat: &[char], txt: &[char]) -> bool {
-    let mut pi = 0;
-    let mut ti = 0;
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-    let mut star_allows_slash = false;
-
-    while ti < txt.len() {
-        if pi < pat.len() && pat[pi] == '*' {
-            let mut is_double = false;
-            while pi + 1 < pat.len() && pat[pi + 1] == '*' {
-                is_double = true;
-                pi += 1;
-            }
-            star_pi = Some(pi);
-            star_ti = ti;
-            star_allows_slash = is_double;
-            pi += 1;
-        } else if pi < pat.len() && pat[pi] == '?' && txt[ti] != '/' {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == '[' {
-            if let Some((matched, next_pi)) = match_char_class(&pat[pi..], txt[ti]) {
-                if matched {
-                    pi += next_pi;
-                    ti += 1;
-                    continue;
-                }
-            }
-            if let Some(sp) = star_pi {
-                if !star_allows_slash && txt[star_ti] == '/' {
-                    return false;
-                }
-                star_ti += 1;
-                ti = star_ti;
-                pi = sp + 1;
-            } else {
-                return false;
-            }
-        } else if pi < pat.len() && pat[pi] == txt[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            if !star_allows_slash && txt[star_ti] == '/' {
-                return false;
-            }
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < pat.len() && pat[pi] == '*' {
-        pi += 1;
-    }
-
-    pi == pat.len()
+enum ClassItem {
+    Single(char),
+    Range(char, char),
 }
 
-fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
-    if pat.is_empty() || pat[0] != '[' || ch == '/' {
+enum GlobToken {
+    Literal(char),
+    AnyNonSlash,
+    StarNonSlash,
+    DoubleStar,
+    DoubleStarSlash,
+    CharClass {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
+}
+
+fn parse_char_class(pat: &[char]) -> Option<(GlobToken, usize)> {
+    if pat.is_empty() || pat[0] != '[' {
         return None;
     }
     let mut i = 1;
@@ -486,7 +488,7 @@ fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
         i += 1;
     }
 
-    let mut matched = false;
+    let mut items = Vec::new();
     let mut found_close = false;
     while i < pat.len() {
         if pat[i] == ']' {
@@ -495,16 +497,10 @@ fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
             break;
         }
         if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
-            let start = pat[i];
-            let end = pat[i + 2];
-            if ch >= start && ch <= end {
-                matched = true;
-            }
+            items.push(ClassItem::Range(pat[i], pat[i + 2]));
             i += 3;
         } else {
-            if pat[i] == ch {
-                matched = true;
-            }
+            items.push(ClassItem::Single(pat[i]));
             i += 1;
         }
     }
@@ -513,7 +509,121 @@ fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
         return None;
     }
 
-    Some((if negated { !matched } else { matched }, i))
+    Some((GlobToken::CharClass { negated, items }, i))
+}
+
+fn tokenize_glob(pat: &[char]) -> Vec<GlobToken> {
+    let mut tokens = Vec::with_capacity(pat.len());
+    let mut i = 0;
+    while i < pat.len() {
+        match pat[i] {
+            '*' => {
+                let start = i;
+                while i < pat.len() && pat[i] == '*' {
+                    i += 1;
+                }
+                let is_double = i - start >= 2;
+                if is_double {
+                    let at_segment_start = start == 0 || pat[start - 1] == '/';
+                    if at_segment_start && i < pat.len() && pat[i] == '/' {
+                        i += 1;
+                        tokens.push(GlobToken::DoubleStarSlash);
+                    } else {
+                        tokens.push(GlobToken::DoubleStar);
+                    }
+                } else {
+                    tokens.push(GlobToken::StarNonSlash);
+                }
+            }
+            '?' => {
+                tokens.push(GlobToken::AnyNonSlash);
+                i += 1;
+            }
+            '[' => {
+                if let Some((tok, consumed)) = parse_char_class(&pat[i..]) {
+                    tokens.push(tok);
+                    i += consumed;
+                } else {
+                    tokens.push(GlobToken::Literal('['));
+                    i += 1;
+                }
+            }
+            ch => {
+                tokens.push(GlobToken::Literal(ch));
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
+fn glob_match_slice(pat: &[char], txt: &[char]) -> bool {
+    let tokens = tokenize_glob(pat);
+    let n = txt.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+
+    for tok in &tokens {
+        curr.fill(false);
+        match tok {
+            GlobToken::Literal(c) => {
+                for j in 0..n {
+                    if prev[j] && txt[j] == *c {
+                        curr[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::AnyNonSlash => {
+                for j in 0..n {
+                    if prev[j] && txt[j] != '/' {
+                        curr[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::CharClass { negated, items } => {
+                for j in 0..n {
+                    if prev[j] && txt[j] != '/' {
+                        let ch = txt[j];
+                        let matched = items.iter().any(|item| match item {
+                            ClassItem::Single(s) => *s == ch,
+                            ClassItem::Range(a, b) => ch >= *a && ch <= *b,
+                        });
+                        if if *negated { !matched } else { matched } {
+                            curr[j + 1] = true;
+                        }
+                    }
+                }
+            }
+            GlobToken::StarNonSlash => {
+                curr[0] = prev[0];
+                for j in 0..n {
+                    curr[j + 1] = prev[j + 1] || (curr[j] && txt[j] != '/');
+                }
+            }
+            GlobToken::DoubleStar => {
+                curr[0] = prev[0];
+                for j in 0..n {
+                    curr[j + 1] = prev[j + 1] || curr[j];
+                }
+            }
+            GlobToken::DoubleStarSlash => {
+                let mut seen_true = false;
+                for j in 0..=n {
+                    if prev[j] {
+                        curr[j] = true;
+                        seen_true = true;
+                    }
+                    if seen_true && j > 0 && txt[j - 1] == '/' {
+                        curr[j] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[n]
 }
 
 #[cfg(test)]

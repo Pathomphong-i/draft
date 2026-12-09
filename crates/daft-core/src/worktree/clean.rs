@@ -30,24 +30,39 @@ pub fn clean_untracked(repo: &Repository, opts: CleanOptions) -> Result<Vec<Path
 
     for rel in untracked {
         let full = workdir.join(&rel);
-        if full.is_file() {
-            removed.push(PathBuf::from(&rel));
-            if !opts.dry_run {
-                fs::remove_file(&full)?;
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if meta.file_type().is_file() || meta.file_type().is_symlink() {
+                if opts.dry_run {
+                    removed.push(PathBuf::from(&rel));
+                } else {
+                    fs::remove_file(&full)?;
+                    removed.push(PathBuf::from(&rel));
+                }
             }
         }
     }
 
     if opts.directories {
         let ignore = crate::worktree::DaftIgnore::load_from_workdir(workdir);
-        // Look for empty untracked directories
+        let dft_dir = repo.dft_dir();
+        // Prune `.dft`/ignored directories BEFORE descending into them
         for entry in walkdir::WalkDir::new(workdir)
             .contents_first(true)
             .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let p = e.path();
+                if !workdir.starts_with(dft_dir) && p.starts_with(dft_dir) {
+                    return false;
+                }
+                !ignore.should_prune_entry(e, workdir)
+            })
             .filter_map(|e| e.ok())
         {
             let path = entry.path();
-            if path.starts_with(repo.dft_dir()) || path == workdir {
+            if path == workdir || (!workdir.starts_with(dft_dir) && path.starts_with(dft_dir)) {
                 continue;
             }
             if entry.file_type().is_dir() {
@@ -56,13 +71,10 @@ pub fn clean_untracked(repo: &Repository, opts: CleanOptions) -> Result<Vec<Path
                     if ignore.is_ignored(&rel_str, true) {
                         continue;
                     }
-                    // If directory is empty
+                    // Check if directory is empty
                     if let Ok(mut read) = fs::read_dir(path) {
-                        if read.next().is_none() {
+                        if read.next().is_none() && (opts.dry_run || fs::remove_dir(path).is_ok()) {
                             removed.push(rel.to_path_buf());
-                            if !opts.dry_run {
-                                let _ = fs::remove_dir(path);
-                            }
                         }
                     }
                 }

@@ -61,6 +61,28 @@ impl IndexEntry {
                 "path contains null byte".to_string(),
             ));
         }
+        if path.starts_with('/') || path.ends_with('/') {
+            return Err(IndexError::InvalidPath(format!(
+                "path '{}' cannot start or end with '/'",
+                path
+            )));
+        }
+        if path.contains("//") {
+            return Err(IndexError::InvalidPath(format!(
+                "path '{}' cannot contain '//'",
+                path
+            )));
+        }
+        if path.contains('\\') {
+            return Err(IndexError::InvalidPath(format!(
+                "path '{}' cannot contain '\\'",
+                path
+            )));
+        }
+        for segment in path.split('/') {
+            crate::object::TreeEntry::validate_name(segment)
+                .map_err(|e| IndexError::InvalidPath(e.to_string()))?;
+        }
         Ok(())
     }
 

@@ -2,6 +2,7 @@ use crate::cli::BranchArgs;
 use crate::error::CliError;
 use crate::output::print_output;
 use daft_core::branch::BranchManager;
+use daft_core::refs::ReferenceTarget;
 use daft_core::Repository;
 use serde::Serialize;
 use std::env;
@@ -46,10 +47,26 @@ pub fn execute(args: BranchArgs, json: bool) -> Result<(), CliError> {
         return Ok(());
     }
 
-    // List branches
+    // List local branches (and remote-tracking branches when `-a` / `--all` is set)
     let branches = manager.list()?;
+    let mut remote_entries: Vec<(String, String)> = Vec::new();
+    if args.all {
+        if let Ok(remote_refs) = repo.refs().list_refs("refs/remotes") {
+            for r in remote_refs {
+                let target_oid = match r.target {
+                    ReferenceTarget::Direct(oid) => Ok(oid),
+                    ReferenceTarget::Symbolic(sym) => repo.refs().resolve(&sym),
+                };
+                if let Ok(oid) = target_oid {
+                    let display = r.name.strip_prefix("refs/").unwrap_or(&r.name).to_string();
+                    remote_entries.push((display, oid.to_hex()));
+                }
+            }
+        }
+    }
+
     if json {
-        let json_entries: Vec<BranchJsonEntry> = branches
+        let mut json_entries: Vec<BranchJsonEntry> = branches
             .into_iter()
             .map(|b| BranchJsonEntry {
                 name: b.name,
@@ -57,6 +74,13 @@ pub fn execute(args: BranchArgs, json: bool) -> Result<(), CliError> {
                 is_head: b.is_head,
             })
             .collect();
+        for (rname, rtarget) in remote_entries {
+            json_entries.push(BranchJsonEntry {
+                name: rname,
+                target: rtarget,
+                is_head: false,
+            });
+        }
         print_output(true, &json_entries, "");
     } else {
         for b in branches {
@@ -65,6 +89,9 @@ pub fn execute(args: BranchArgs, json: bool) -> Result<(), CliError> {
             } else {
                 println!("  {}", b.name);
             }
+        }
+        for (rname, _) in remote_entries {
+            println!("  {}", rname);
         }
     }
 

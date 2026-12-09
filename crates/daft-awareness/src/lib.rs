@@ -6,6 +6,7 @@
 pub mod entropy;
 pub mod error;
 pub mod foresee;
+pub(crate) mod fs_util;
 pub mod observe;
 pub mod radar;
 pub mod territory;

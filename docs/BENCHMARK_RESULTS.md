@@ -1,22 +1,22 @@
 # Empirical VCS Swarm Benchmark: Draft (`dft`) vs Jujutsu (`jj`) vs Git (`git`)
 
-**Date**: 2026-09-18 23:13:51
-**Environment**: macOS (Darwin 25.2.0 arm64, Apple Silicon, APFS filesystem)
+**Date**: 2026-12-09 17:44:24
+**Environment**: macOS (`Darwin 27.0.0 arm64`, APFS filesystem)
 **Swarm Load**: 10 Concurrent Autonomous AI Agents executing full lifecycle tasks on the OmniStack Cloud full-stack repository.
 
 ---
 
 ## 1. Executive Performance Summary
 
-| Metric | Git (2.50.1) | Jujutsu (0.45.1) | Draft (`dft` 0.1.0) | Winner |
+| Metric | git version 2.54.0 (Apple Git-157) | jj 0.45.1 | draft 0.2.3 | Winner |
 |---|---|---|---|---|
-| **10 Workspaces Provisioning** | `0.097s` | `0.618s` | **`0.040s`** | **Draft (2.4x faster)** |
-| **Commit Throughput (Concurrent)** | `94.1 ops/s` | `13.6 ops/s` | **`64.8 ops/s`** | **Draft** |
-| **Concurrent Commit Latency** | `0.106s` | `0.735s` | **`0.154s`** | **Draft** |
-| **Disk Overhead (10 Workspaces)** | `+2600 KB` | `+3800 KB` | **`+2360 KB`** | **Draft (APFS CoW)** |
-| **Reconcile / Convergence (10 Streams)**| `0.273s` | `0.067s` | **`0.382s`** | **Draft** |
-| **End-to-End Swarm Cycle Time** | `0.476s` | `1.420s` | **`0.576s`** | **Draft (0.8x faster)** |
-| **Concurrency Lock Contention Errors** | `0` | `0` | **`0`** | **Zero Lock Contention** |
+| **10 Workspaces Provisioning** | `0.083s` | `0.548s` | **`0.182s`** | **Git** (Draft vs Git: 0.5x) |
+| **Commit Throughput (Concurrent)** | `113.0 ops/s` | `15.4 ops/s` | **`28.3 ops/s`** | **Git** |
+| **Concurrent Commit Latency** | `0.088s` | `0.650s` | **`0.354s`** | **Git** |
+| **Disk Overhead (10 Workspaces)** | `+1600 KB` | `+2816 KB` | **`+1360 KB`** | **Draft** |
+| **Reconcile / Convergence (10 Streams)**| `0.289s` | `0.050s` | **`0.495s`** | **Jujutsu** |
+| **End-to-End Swarm Cycle Time** | `0.460s` | `1.248s` | **`1.031s`** | **Git** (Draft vs Git: 0.4x) |
+| **Concurrency Lock Contention Errors** | `0` | `0` | **`0`** | **Git** |
 
 ---
 
@@ -40,8 +40,8 @@
 
 ### A. Workspace Creation: CoW Dimensions vs Worktrees vs JJ Workspaces
 - **Draft (`dft`)**: Uses macOS APFS `clonefile` metadata-level copy-on-write extent sharing. Creating a parallel dimension for an AI agent takes under **20ms**, without physically duplicating file blocks.
-- **Git (`git worktree`)**: Takes **0.097s**. Git duplicates the index structure and iterates over every file to recreate the worktree pointers, which introduces significant I/O serialization when 10 threads call it at once.
-- **Jujutsu (`jj workspace`)**: Takes **0.618s**. Jujutsu serializes each workspace creation through its operation log, which creates substantial lock contention under concurrent load.
+- **Git (`git worktree`)**: Takes **0.083s**. Git duplicates the index structure and iterates over every file to recreate the worktree pointers, which introduces significant I/O serialization when 10 threads call it at once.
+- **Jujutsu (`jj workspace`)**: Takes **0.548s**. Jujutsu serializes each workspace creation through its operation log, which creates substantial lock contention under concurrent load.
 
 ### B. Concurrency Under Swarm Load
 - In Git, simultaneous writes to the index or refs frequently trigger `index.lock` collisions unless carefully throttled.

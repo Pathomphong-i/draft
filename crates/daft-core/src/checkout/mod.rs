@@ -4,7 +4,7 @@ use crate::cas::ObjectId;
 use crate::error::DaftError;
 use crate::merge::checkout_tree;
 use crate::object::Commit;
-use crate::refs::ReferenceTarget;
+use crate::refs::{validate_ref_name, ReferenceTarget};
 use crate::repo::Repository;
 use crate::worktree::reset::resolve_commit;
 use std::path::Path;
@@ -20,11 +20,12 @@ impl<'a> CheckoutEngine<'a> {
 
     /// Switches to an existing branch or creates and switches with `-c`.
     pub fn switch_branch(&self, branch_name: &str, create: bool) -> Result<(), DaftError> {
+        validate_ref_name(branch_name)?;
         let branch_ref = format!("refs/heads/{}", branch_name);
 
         if create {
             let manager = crate::branch::BranchManager::new(self.repo);
-            let _ = manager.create(branch_name, None, false);
+            manager.create(branch_name, None, false)?;
         }
 
         let target_oid = self.repo.refs().resolve(&branch_ref)?;

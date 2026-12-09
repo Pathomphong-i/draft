@@ -117,7 +117,11 @@ fn test_stress_index_path_clamping_boundary_sweep() {
 
     for &len in &boundary_lengths {
         let index_path = dir.path().join(format!("index_{}", len));
-        let path = "d/".repeat(len / 2) + if len % 2 == 1 { "x" } else { "" };
+        let path = if len % 2 == 1 {
+            "d/".repeat(len / 2) + "x"
+        } else {
+            "d/".repeat((len / 2) - 1) + "xx"
+        };
         assert_eq!(path.len(), len);
 
         let oid = ObjectId::hash(path.as_bytes());

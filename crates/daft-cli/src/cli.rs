@@ -1086,7 +1086,13 @@ pub struct ForeseeArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct OverlapArgs {}
+pub struct OverlapArgs {
+    #[arg(help = "First dimension to compare (optional)")]
+    pub dim1: Option<String>,
+
+    #[arg(help = "Second dimension to compare (optional)")]
+    pub dim2: Option<String>,
+}
 
 #[derive(Args, Debug)]
 pub struct EntropyArgs {
@@ -1333,7 +1339,7 @@ pub struct UiArgs {
     #[arg(
         long = "host",
         default_value = "127.0.0.1",
-        env = "DFT_HOST",
+        env = "DFT_UI_HOST",
         help = "Host/IP address to bind to"
     )]
     pub host: String,

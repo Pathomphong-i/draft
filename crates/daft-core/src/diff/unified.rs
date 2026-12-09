@@ -47,11 +47,14 @@ pub fn create_hunks(ops: &[EditOp], context: usize) -> Vec<Hunk> {
     // Group edits separated by <= 2 * context
     let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut current_start = edit_indices[0].saturating_sub(context);
-    let mut current_end = (edit_indices[0] + context + 1).min(ops.len());
+    let mut current_end = edit_indices[0]
+        .saturating_add(context)
+        .saturating_add(1)
+        .min(ops.len());
 
     for &idx in &edit_indices[1..] {
         let next_start = idx.saturating_sub(context);
-        let next_end = (idx + context + 1).min(ops.len());
+        let next_end = idx.saturating_add(context).saturating_add(1).min(ops.len());
 
         if next_start <= current_end {
             current_end = next_end;
@@ -139,7 +142,10 @@ pub fn generate_file_patch(
     let old_bytes = old_content.unwrap_or(&[]);
     let new_bytes = new_content.unwrap_or(&[]);
 
-    let binary = is_binary(old_bytes) || is_binary(new_bytes);
+    let old_utf8 = std::str::from_utf8(old_bytes);
+    let new_utf8 = std::str::from_utf8(new_bytes);
+    let binary =
+        is_binary(old_bytes) || is_binary(new_bytes) || old_utf8.is_err() || new_utf8.is_err();
 
     if binary {
         let changed = old_bytes != new_bytes;
@@ -151,8 +157,8 @@ pub fn generate_file_patch(
         };
     }
 
-    let old_text = std::str::from_utf8(old_bytes).unwrap_or("");
-    let new_text = std::str::from_utf8(new_bytes).unwrap_or("");
+    let old_text = old_utf8.unwrap();
+    let new_text = new_utf8.unwrap();
 
     if old_text == new_text {
         return FilePatch {

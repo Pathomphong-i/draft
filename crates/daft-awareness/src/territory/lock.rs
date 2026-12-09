@@ -1,7 +1,7 @@
 use crate::error::AwarenessError;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,13 @@ impl TerritoryLockGuard {
         operation: &str,
         timeout: Duration,
     ) -> Result<Self, AwarenessError> {
-        let _ = std::fs::create_dir_all(territory_dir);
+        std::fs::create_dir_all(territory_dir).map_err(|e| {
+            AwarenessError::TerritoryLock(format!(
+                "Failed to create territory directory '{}': {}",
+                territory_dir.display(),
+                e
+            ))
+        })?;
         let lock_path = territory_dir.join(".lock");
         let file = OpenOptions::new()
             .read(true)
@@ -59,6 +65,21 @@ impl TerritoryLockGuard {
                         _lock_path: lock_path,
                         file: Some(file),
                     });
+                }
+
+                let os_err = io::Error::last_os_error();
+                let raw_errno = os_err.raw_os_error();
+                let retryable = os_err.kind() == io::ErrorKind::WouldBlock
+                    || os_err.kind() == io::ErrorKind::Interrupted
+                    || raw_errno == Some(libc::EWOULDBLOCK)
+                    || raw_errno == Some(libc::EAGAIN)
+                    || raw_errno == Some(libc::EINTR);
+                if !retryable {
+                    return Err(AwarenessError::TerritoryLock(format!(
+                        "flock failed on '{}': {}",
+                        lock_path.display(),
+                        os_err
+                    )));
                 }
             }
 

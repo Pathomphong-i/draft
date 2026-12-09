@@ -162,10 +162,15 @@ impl TimelineGraphBuilder {
 
         for dim in &mut dimensions {
             if let Some(ref parent_name) = dim.parent {
-                let parent_head = dim_mgr
-                    .read_dimension_metadata(parent_name)
+                let parent_head = DimensionRepository::for_dimension(Arc::clone(repo), parent_name)
                     .ok()
-                    .and_then(|m| m.head_commit);
+                    .and_then(|r| r.head_commit())
+                    .or_else(|| {
+                        dim_mgr
+                            .read_dimension_metadata(parent_name)
+                            .ok()
+                            .and_then(|m| m.head_commit)
+                    });
 
                 let this_head = dim
                     .head_commit

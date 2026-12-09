@@ -11,9 +11,13 @@ pub fn render_dot(graph: &MultiverseTimelineGraph) -> String {
     );
     out.push_str("  edge [fontname=\"Helvetica,Arial,sans-serif\", fontsize=9];\n\n");
 
+    // Map dimension name -> DOT node ID (head commit node if present, else virtual dim node)
+    let mut dim_dot_node: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
     // Group nodes by dimension cluster
     for dim in &graph.dimensions {
-        let safe_dim_id = dim.name.replace('-', "_");
+        let safe_dim_id = sanitize_dot_id(&dim.name);
         let active_str = if dim.is_active { " (active)" } else { "" };
         out.push_str(&format!("  subgraph cluster_{} {{\n", safe_dim_id));
         out.push_str(&format!(
@@ -26,10 +30,18 @@ pub fn render_dot(graph: &MultiverseTimelineGraph) -> String {
         out.push_str("    fillcolor=\"#F8FAFC\";\n\n");
 
         // Dimension virtual node if no commits
-        if dim.head_commit.is_none() {
+        if let Some(ref head_hex) = dim.head_commit {
+            let short: String = head_hex.chars().take(7).collect();
+            dim_dot_node.insert(
+                dim.name.clone(),
+                format!("node_{}", sanitize_dot_id(&short)),
+            );
+        } else {
+            let virtual_id = format!("dim_{}", safe_dim_id);
+            dim_dot_node.insert(dim.name.clone(), virtual_id.clone());
             out.push_str(&format!(
-                "    \"dim_{}\" [label=\"{} [unborn]\", shape=box, style=\"filled,rounded\", fillcolor=\"#E2E8F0\"];\n",
-                safe_dim_id,
+                "    \"{}\" [label=\"{} [unborn]\", shape=box, style=\"filled,rounded\", fillcolor=\"#E2E8F0\"];\n",
+                virtual_id,
                 escape_str(&dim.name)
             ));
         }
@@ -53,10 +65,15 @@ pub fn render_dot(graph: &MultiverseTimelineGraph) -> String {
                         "shape=note, style=\"dashed,filled\", fillcolor=\"#FECDD3\""
                     }
                 };
-                let label = format!("{}\n{}", node.short_id, escape_str(&node.summary));
+                let safe_node_id = sanitize_dot_id(&node.short_id);
+                let label = format!(
+                    "{}\\n{}",
+                    escape_str(&node.short_id),
+                    escape_str(&node.summary)
+                );
                 out.push_str(&format!(
                     "    \"node_{}\" [label=\"{}\", {}];\n",
-                    node.short_id, label, shape
+                    safe_node_id, label, shape
                 ));
             }
         }
@@ -68,26 +85,39 @@ pub fn render_dot(graph: &MultiverseTimelineGraph) -> String {
     for node in &graph.nodes {
         if node.head_of_dimensions.is_empty() {
             let shape = "shape=ellipse, style=filled, fillcolor=\"#E2E8F0\"";
-            let label = format!("{}\n{}", node.short_id, escape_str(&node.summary));
+            let safe_node_id = sanitize_dot_id(&node.short_id);
+            let label = format!(
+                "{}\\n{}",
+                escape_str(&node.short_id),
+                escape_str(&node.summary)
+            );
             out.push_str(&format!(
                 "  \"node_{}\" [label=\"{}\", {}];\n",
-                node.short_id, label, shape
+                safe_node_id, label, shape
             ));
         }
     }
 
     // Edges
     for edge in &graph.edges {
-        let src_short = if edge.source.len() >= 7 {
-            &edge.source[..7]
-        } else {
-            &edge.source
-        };
-        let tgt_short = if edge.target.len() >= 7 {
-            &edge.target[..7]
-        } else {
-            &edge.target
-        };
+        if edge.edge_type == super::graph::TimelineEdgeType::EntangleLink {
+            let src_id = dim_dot_node
+                .get(&edge.source)
+                .cloned()
+                .unwrap_or_else(|| format!("dim_{}", sanitize_dot_id(&edge.source)));
+            let tgt_id = dim_dot_node
+                .get(&edge.target)
+                .cloned()
+                .unwrap_or_else(|| format!("dim_{}", sanitize_dot_id(&edge.target)));
+            out.push_str(&format!(
+                "  \"{}\" -> \"{}\" [color=\"#06B6D4\", style=dotted, dir=both, label=\"entangled\"];\n",
+                src_id, tgt_id
+            ));
+            continue;
+        }
+
+        let src_short: String = edge.source.chars().take(7).collect();
+        let tgt_short: String = edge.target.chars().take(7).collect();
 
         let style = match edge.edge_type {
             super::graph::TimelineEdgeType::CommitParent => "color=\"#64748B\"",
@@ -96,14 +126,14 @@ pub fn render_dot(graph: &MultiverseTimelineGraph) -> String {
             }
             super::graph::TimelineEdgeType::MergeInput => "color=\"#10B981\"",
             super::graph::TimelineEdgeType::LiveWorkspace => "color=\"#E11D48\", style=dashed",
-            super::graph::TimelineEdgeType::EntangleLink => {
-                "color=\"#06B6D4\", style=dotted, dir=both, label=\"entangled\""
-            }
+            super::graph::TimelineEdgeType::EntangleLink => unreachable!(),
         };
 
         out.push_str(&format!(
             "  \"node_{}\" -> \"node_{}\" [{}];\n",
-            src_short, tgt_short, style
+            sanitize_dot_id(&src_short),
+            sanitize_dot_id(&tgt_short),
+            style
         ));
     }
 
@@ -113,8 +143,8 @@ pub fn render_dot(graph: &MultiverseTimelineGraph) -> String {
             if let Some(ref p) = dim.parent {
                 out.push_str(&format!(
                     "  \"dim_{}\" -> \"dim_{}\" [style=dashed, label=\"forked\"];\n",
-                    dim.name.replace('-', "_"),
-                    p.replace('-', "_")
+                    sanitize_dot_id(&dim.name),
+                    sanitize_dot_id(p)
                 ));
             }
         }
@@ -124,6 +154,26 @@ pub fn render_dot(graph: &MultiverseTimelineGraph) -> String {
     out
 }
 
+fn sanitize_dot_id(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, '_');
+    }
+    out
+}
+
 fn escape_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "")
 }

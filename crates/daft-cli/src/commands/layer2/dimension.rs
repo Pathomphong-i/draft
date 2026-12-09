@@ -56,8 +56,11 @@ pub fn execute(args: DimensionArgs, json: bool) -> Result<(), CliError> {
         }
 
         DimensionAction::Enter { name } => {
-            if name != "mainline" && !manager.dimensions_dir().join(&name).exists() {
-                return Err(CliError::DimensionNotFound(name));
+            if name != "mainline" {
+                daft_dimension::validate_dimension_name(&name)?;
+                if !manager.dimensions_dir().join(&name).exists() {
+                    return Err(CliError::DimensionNotFound(name));
+                }
             }
 
             let current = manager.current_dimension_name();
@@ -82,11 +85,14 @@ pub fn execute(args: DimensionArgs, json: bool) -> Result<(), CliError> {
 
         DimensionAction::Snapshot { all, name, message } => {
             let repo_ref = manager.repo().as_ref();
+            let ts = chrono::Utc::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() * 1_000_000);
             if all {
                 let dims = manager.list_dimensions()?;
-                let ts = chrono::Utc::now().timestamp_millis();
-                for d in dims {
-                    let snap_name = format!("snap_{}_{}", d.name, ts);
+                for (idx, d) in dims.into_iter().enumerate() {
+                    let safe_dim = d.name.replace(['/', '\\'], "_");
+                    let snap_name = format!("snap_{}_{}_{}", safe_dim, ts, idx);
                     SnapshotManager::create_snapshot(
                         repo_ref,
                         &d.name,
@@ -97,8 +103,11 @@ pub fn execute(args: DimensionArgs, json: bool) -> Result<(), CliError> {
                 }
             } else {
                 let dim_name = name.unwrap_or_else(|| manager.current_dimension_name());
-                let ts = chrono::Utc::now().timestamp_millis();
-                let snap_name = format!("snap_{}_{}", dim_name, ts);
+                if dim_name != "mainline" {
+                    daft_dimension::validate_dimension_name(&dim_name)?;
+                }
+                let safe_dim = dim_name.replace(['/', '\\'], "_");
+                let snap_name = format!("snap_{}_{}", safe_dim, ts);
                 SnapshotManager::create_snapshot(
                     repo_ref,
                     &dim_name,

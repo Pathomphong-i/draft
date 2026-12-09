@@ -1,4 +1,5 @@
-use chrono::{DateTime, Duration, Utc};
+use crate::territory::claim::compute_expires_at;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,7 +25,7 @@ impl Fence {
         reason: Option<String>,
     ) -> Self {
         let created_at = Utc::now();
-        let expires_at = ttl_seconds.map(|secs| created_at + Duration::seconds(secs as i64));
+        let expires_at = ttl_seconds.map(|secs| compute_expires_at(created_at, secs));
         let id_source = format!("{}:{:?}:{:?}", path_glob, owner_dimension, agent_id);
         let oid = daft_core::cas::ObjectId::hash(id_source.as_bytes());
         let id = format!("fence_{}", &oid.to_hex()[..16]);

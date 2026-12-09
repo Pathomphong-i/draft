@@ -4,8 +4,91 @@ use crate::output::print_output;
 use daft_core::Repository;
 use daft_sync::{CronosDaemon, EntangleDirection, EntangleEngine, SyncStrategy, WatchedDimension};
 use std::env;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn parse_interval_secs(raw: &str) -> Result<u64, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::General(
+            "Interval duration cannot be empty".into(),
+        ));
+    }
+    let secs = if let Some(num_str) = trimmed.strip_suffix('m') {
+        let num = num_str
+            .parse::<u64>()
+            .map_err(|_| CliError::General(format!("Invalid interval duration: '{}'", raw)))?;
+        num.checked_mul(60)
+            .ok_or_else(|| CliError::General(format!("Interval duration overflow: '{}'", raw)))?
+    } else if let Some(num_str) = trimmed.strip_suffix('h') {
+        let num = num_str
+            .parse::<u64>()
+            .map_err(|_| CliError::General(format!("Invalid interval duration: '{}'", raw)))?;
+        num.checked_mul(3600)
+            .ok_or_else(|| CliError::General(format!("Interval duration overflow: '{}'", raw)))?
+    } else if let Some(num_str) = trimmed.strip_suffix('s') {
+        num_str
+            .parse::<u64>()
+            .map_err(|_| CliError::General(format!("Invalid interval duration: '{}'", raw)))?
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| CliError::General(format!("Invalid interval duration: '{}'", raw)))?
+    };
+
+    if secs == 0 {
+        return Err(CliError::General(format!(
+            "Interval duration must be greater than 0: '{}'",
+            raw
+        )));
+    }
+    Ok(secs)
+}
+
+fn parse_worker_flags(tokens: &[String]) -> Result<(u64, SyncStrategy), CliError> {
+    let mut interval_sec = 30u64;
+    let mut strategy = SyncStrategy::Merge;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--interval" {
+            let raw = tokens
+                .get(i + 1)
+                .ok_or_else(|| CliError::General("Option '--interval' requires a value".into()))?;
+            interval_sec = parse_interval_secs(raw)?;
+            i += 2;
+        } else if let Some(raw) = tok.strip_prefix("--interval=") {
+            interval_sec = parse_interval_secs(raw)?;
+            i += 1;
+        } else if tok == "--strategy" {
+            let raw = tokens
+                .get(i + 1)
+                .ok_or_else(|| CliError::General("Option '--strategy' requires a value".into()))?;
+            strategy = raw.parse::<SyncStrategy>().map_err(CliError::General)?;
+            i += 2;
+        } else if let Some(raw) = tok.strip_prefix("--strategy=") {
+            strategy = raw.parse::<SyncStrategy>().map_err(CliError::General)?;
+            i += 1;
+        } else {
+            return Err(CliError::General(format!(
+                "Unknown cronos option: '{}'",
+                tok
+            )));
+        }
+    }
+
+    Ok((interval_sec, strategy))
+}
 
 pub fn execute_entangle(args: EntangleArgs) -> Result<(), CliError> {
     let cwd = env::current_dir()?;
@@ -168,38 +251,7 @@ pub fn execute_cronos(args: CronosArgs) -> Result<(), CliError> {
                 )));
             }
 
-            let mut interval_sec = 30u64;
-            let mut strategy = SyncStrategy::Merge;
-
-            let mut i = 1;
-            while i < args.args.len() {
-                if args.args[i] == "--interval" && i + 1 < args.args.len() {
-                    let raw = &args.args[i + 1];
-                    let trimmed = raw.trim_end_matches('s').trim_end_matches('m');
-                    if let Ok(num) = trimmed.parse::<u64>() {
-                        interval_sec = if raw.ends_with('m') { num * 60 } else { num };
-                    }
-                    i += 2;
-                } else if let Some(raw) = args.args[i].strip_prefix("--interval=") {
-                    let trimmed = raw.trim_end_matches('s').trim_end_matches('m');
-                    if let Ok(num) = trimmed.parse::<u64>() {
-                        interval_sec = if raw.ends_with('m') { num * 60 } else { num };
-                    }
-                    i += 1;
-                } else if args.args[i] == "--strategy" && i + 1 < args.args.len() {
-                    if let Ok(st) = args.args[i + 1].parse::<SyncStrategy>() {
-                        strategy = st;
-                    }
-                    i += 2;
-                } else if let Some(raw) = args.args[i].strip_prefix("--strategy=") {
-                    if let Ok(st) = raw.parse::<SyncStrategy>() {
-                        strategy = st;
-                    }
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
+            let (interval_sec, strategy) = parse_worker_flags(&args.args[1..])?;
 
             let current_exe = std::env::current_exe()?;
             let mut cmd = std::process::Command::new(current_exe);
@@ -209,37 +261,73 @@ pub fn execute_cronos(args: CronosArgs) -> Result<(), CliError> {
                 .arg(format!("{}s", interval_sec))
                 .arg("--strategy")
                 .arg(format!("{:?}", strategy).to_lowercase());
-            cmd.current_dir(&cwd);
+            cmd.current_dir(repo.dft_dir());
             cmd.stdin(std::process::Stdio::null());
             cmd.stdout(std::process::Stdio::null());
             cmd.stderr(std::process::Stdio::null());
-            let _child = cmd.spawn()?;
 
-            // Allow worker to acquire kernel lock and write PID
-            std::thread::sleep(Duration::from_millis(50));
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                // SAFETY: setsid() is async-signal-safe and detaches the worker into its own
+                // session so terminal hangup (SIGHUP) cannot terminate the background daemon.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+
+            let mut child = cmd.spawn()?;
+
+            // Poll up to 500ms to confirm worker actually stayed alive and acquired its lock
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut started = false;
+            while Instant::now() < deadline {
+                if let Some(status) = child.try_wait()? {
+                    return Err(CliError::General(format!(
+                        "Cronos worker exited unexpectedly during startup (status: {})",
+                        status
+                    )));
+                }
+                if daemon.is_running() {
+                    started = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
+            if !started {
+                if let Some(status) = child.try_wait()? {
+                    return Err(CliError::General(format!(
+                        "Cronos worker exited unexpectedly during startup (status: {})",
+                        status
+                    )));
+                }
+                if !daemon.is_running() {
+                    return Err(CliError::General(
+                        "Cronos background daemon failed to start within 500ms".into(),
+                    ));
+                }
+            }
+
             println!("Cronos background daemon started");
         }
 
         "_worker" => {
-            let mut interval_sec = 30u64;
-            let mut strategy = SyncStrategy::Merge;
+            let (interval_sec, strategy) = parse_worker_flags(&args.args[1..])?;
 
-            let mut i = 1;
-            while i < args.args.len() {
-                if args.args[i] == "--interval" && i + 1 < args.args.len() {
-                    let raw = &args.args[i + 1];
-                    let trimmed = raw.trim_end_matches('s').trim_end_matches('m');
-                    if let Ok(num) = trimmed.parse::<u64>() {
-                        interval_sec = if raw.ends_with('m') { num * 60 } else { num };
-                    }
-                    i += 2;
-                } else if args.args[i] == "--strategy" && i + 1 < args.args.len() {
-                    if let Ok(st) = args.args[i + 1].parse::<SyncStrategy>() {
-                        strategy = st;
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
+            #[cfg(unix)]
+            {
+                STOP_REQUESTED.store(false, Ordering::SeqCst);
+                // SAFETY: handle_stop_signal performs only a single async-signal-safe AtomicBool store.
+                unsafe {
+                    let handler = handle_stop_signal as *const () as libc::sighandler_t;
+                    libc::signal(libc::SIGTERM, handler);
+                    libc::signal(libc::SIGINT, handler);
                 }
             }
 
@@ -247,20 +335,40 @@ pub fn execute_cronos(args: CronosArgs) -> Result<(), CliError> {
                 return Err(CliError::General(e.to_string()));
             }
 
-            let my_pid = std::process::id();
-            let step = Duration::from_millis(100);
-            let mut elapsed = Duration::from_secs(0);
             let interval = Duration::from_secs(interval_sec.max(1));
+            let mut last_tick = Instant::now();
 
-            loop {
-                std::thread::sleep(step);
-                elapsed += step;
-                if daemon.get_running_pid() != Some(my_pid) {
-                    break;
+            #[cfg(unix)]
+            {
+                while !STOP_REQUESTED.load(Ordering::SeqCst) {
+                    if last_tick.elapsed() >= interval {
+                        let _ = daemon.run_tick();
+                        last_tick = Instant::now();
+                        continue;
+                    }
+                    // Sleep in 1s chunks; libc::sleep wakes immediately on SIGTERM/SIGINT
+                    // without polling daemon.pid on disk.
+                    unsafe {
+                        libc::sleep(1);
+                    }
                 }
-                if elapsed >= interval {
-                    let _ = daemon.run_tick();
-                    elapsed = Duration::from_secs(0);
+            }
+
+            #[cfg(not(unix))]
+            {
+                let my_pid = std::process::id();
+                loop {
+                    let remaining = interval.saturating_sub(last_tick.elapsed());
+                    let chunk =
+                        Duration::from_secs(1).min(remaining.max(Duration::from_millis(100)));
+                    std::thread::sleep(chunk);
+                    if daemon.get_running_pid() != Some(my_pid) {
+                        break;
+                    }
+                    if last_tick.elapsed() >= interval {
+                        let _ = daemon.run_tick();
+                        last_tick = Instant::now();
+                    }
                 }
             }
         }
@@ -314,7 +422,12 @@ pub fn execute_cronos(args: CronosArgs) -> Result<(), CliError> {
         }
 
         "pause" => {
-            let dim = args.args.get(1).map(|s| s.as_str()).unwrap_or("unknown");
+            let dim = args
+                .args
+                .get(1)
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| CliError::General("Usage: dft cronos pause <dimension>".into()))?;
             daemon
                 .pause(dim)
                 .map_err(|e| CliError::General(e.to_string()))?;
@@ -322,7 +435,12 @@ pub fn execute_cronos(args: CronosArgs) -> Result<(), CliError> {
         }
 
         "resume" => {
-            let dim = args.args.get(1).map(|s| s.as_str()).unwrap_or("unknown");
+            let dim = args
+                .args
+                .get(1)
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| CliError::General("Usage: dft cronos resume <dimension>".into()))?;
             daemon
                 .resume(dim)
                 .map_err(|e| CliError::General(e.to_string()))?;
@@ -361,18 +479,10 @@ pub fn execute_cronos(args: CronosArgs) -> Result<(), CliError> {
                     i += 1;
                 } else if token == "--interval" && i + 1 < sub_args.len() {
                     let raw = &sub_args[i + 1];
-                    let trimmed = raw.trim_end_matches('s').trim_end_matches('m');
-                    let num = trimmed.parse::<u64>().map_err(|_| {
-                        CliError::General(format!("Invalid interval duration: '{}'", raw))
-                    })?;
-                    interval_opt = Some(if raw.ends_with('m') { num * 60 } else { num });
+                    interval_opt = Some(parse_interval_secs(raw)?);
                     i += 2;
                 } else if let Some(raw) = token.strip_prefix("--interval=") {
-                    let trimmed = raw.trim_end_matches('s').trim_end_matches('m');
-                    let num = trimmed.parse::<u64>().map_err(|_| {
-                        CliError::General(format!("Invalid interval duration: '{}'", raw))
-                    })?;
-                    interval_opt = Some(if raw.ends_with('m') { num * 60 } else { num });
+                    interval_opt = Some(parse_interval_secs(raw)?);
                     i += 1;
                 } else if token == "--watch" && i + 1 < sub_args.len() {
                     watch_dim_opt = Some(sub_args[i + 1].clone());

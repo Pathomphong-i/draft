@@ -1,14 +1,13 @@
 use crate::error::AwarenessError;
 use crate::foresee::ForeseeSubsystem;
-use crate::observe::ObserveSubsystem;
+use crate::observe::VirtualFileEntry;
+use daft_core::cas::ObjectId;
+use daft_core::diff::binary::is_binary;
 use daft_core::diff::myers::{myers_diff, EditOpKind};
-use daft_core::diff::tree::flatten_tree;
-use daft_core::graph::{walk_commits, StoreCommitGraph};
-use daft_core::object::Commit;
+use daft_core::graph::{CommitAccessor, StoreCommitGraph};
 use daft_core::Repository;
-use daft_dimension::DimensionRepository;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -36,66 +35,77 @@ impl EntropySubsystem {
         Self { repo }
     }
 
-    /// Computes quantitative mathematical divergence entropy H(D1, D2).
-    pub fn calculate(&self, dim1: &str, dim2: &str) -> Result<EntropyMetrics, AwarenessError> {
-        let observe = ObserveSubsystem::new(Arc::clone(&self.repo));
-        let foresee = ForeseeSubsystem::new(Arc::clone(&self.repo));
-
-        let report = foresee.predict(dim1, dim2)?;
-
-        let dim1_repo = DimensionRepository::for_dimension(Arc::clone(&self.repo), dim1)?;
-        let dim2_repo = DimensionRepository::for_dimension(Arc::clone(&self.repo), dim2)?;
-
-        let h1 = dim1_repo.head_commit();
-        let h2 = dim2_repo.head_commit();
-
-        // 1. Files in base
-        let mut base_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        if let Some(base_oid) = report.lca_commit {
-            if let Ok(raw) = self.repo.cas().read_raw(&base_oid) {
-                if let Ok(commit) = Commit::deserialize(&raw.data) {
-                    let mut tree_entries = BTreeMap::new();
-                    let _ = flatten_tree(
-                        self.repo.cas().as_ref(),
-                        &commit.tree,
-                        "",
-                        &mut tree_entries,
-                    );
-                    for (p, (_m, oid)) in tree_entries {
-                        if let Ok(blob) = self.repo.cas().read_raw(&oid) {
-                            base_files.insert(p, blob.data);
-                        }
-                    }
+    /// Computes line churn between an optional base blob and an optional dimension blob,
+    /// handling additions, modifications, deletions, and binary files safely without running
+    /// Myers diff on binary payloads.
+    fn compute_side_churn(base: Option<&[u8]>, side: Option<&[u8]>) -> usize {
+        match (base, side) {
+            (Some(b), Some(s)) => {
+                if is_binary(b) || is_binary(s) {
+                    usize::from(b != s)
+                } else {
+                    let base_text = String::from_utf8_lossy(b);
+                    let side_text = String::from_utf8_lossy(s);
+                    myers_diff(&base_text, &side_text)
+                        .into_iter()
+                        .filter(|op| op.kind != EditOpKind::Equal)
+                        .count()
                 }
             }
+            (None, Some(s)) => {
+                if is_binary(s) {
+                    1
+                } else {
+                    String::from_utf8_lossy(s).lines().count()
+                }
+            }
+            (Some(b), None) => {
+                // Deleted file: every line removed contributes to churn
+                if is_binary(b) {
+                    1
+                } else {
+                    String::from_utf8_lossy(b).lines().count()
+                }
+            }
+            (None, None) => 0,
         }
+    }
 
-        // 2. Virtual files
-        let files1 = observe.get_dimension_virtual_files(dim1)?;
-        let files2 = observe.get_dimension_virtual_files(dim2)?;
+    /// Computes quantitative mathematical divergence entropy H(D1, D2).
+    pub fn calculate(&self, dim1: &str, dim2: &str) -> Result<EntropyMetrics, AwarenessError> {
+        let foresee = ForeseeSubsystem::new(Arc::clone(&self.repo));
 
-        // Find modified paths in D1 relative to base
+        // Reuse the lazy tree & virtual projections already collected by Foresee
+        let ctx = foresee.predict_with_context(dim1, dim2)?;
+        let report = ctx.report;
+        let h1 = ctx.h1;
+        let h2 = ctx.h2;
+        let base_oids = ctx.base_oids;
+        let entries1 = ctx.entries1;
+        let entries2 = ctx.entries2;
+
+        // Find modified paths in D1 relative to base (pure OID comparison, zero blob reads)
         let mut m1: HashSet<String> = HashSet::new();
-        for (p, data1) in &files1 {
-            if base_files.get(p).map(|v| v.as_slice()) != Some(data1.as_slice()) {
+        for (p, e1) in &entries1 {
+            if base_oids.get(p).copied() != Some(e1.oid()) {
                 m1.insert(p.clone());
             }
         }
-        for p in base_files.keys() {
-            if !files1.contains_key(p) {
+        for p in base_oids.keys() {
+            if !entries1.contains_key(p) {
                 m1.insert(p.clone());
             }
         }
 
-        // Find modified paths in D2 relative to base
+        // Find modified paths in D2 relative to base (pure OID comparison, zero blob reads)
         let mut m2: HashSet<String> = HashSet::new();
-        for (p, data2) in &files2 {
-            if base_files.get(p).map(|v| v.as_slice()) != Some(data2.as_slice()) {
+        for (p, e2) in &entries2 {
+            if base_oids.get(p).copied() != Some(e2.oid()) {
                 m2.insert(p.clone());
             }
         }
-        for p in base_files.keys() {
-            if !files2.contains_key(p) {
+        for p in base_oids.keys() {
+            if !entries2.contains_key(p) {
                 m2.insert(p.clone());
             }
         }
@@ -118,28 +128,31 @@ impl EntropySubsystem {
             total_conflict_lines += hunk.ours_lines.len() + hunk.theirs_lines.len();
         }
 
-        // Compute churn across modified files
+        // Compute churn across modified/added/deleted files (skipping binary diffs safely)
+        let cas = self.repo.cas().as_ref();
         let mut total_lines_churned = 0;
         for p in &m_union {
-            let base_text = base_files
-                .get(p)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            if let Some(b1) = files1.get(p) {
-                let t1 = String::from_utf8_lossy(b1);
-                for op in myers_diff(&base_text, &t1) {
-                    if op.kind != EditOpKind::Equal {
-                        total_lines_churned += 1;
-                    }
-                }
+            let base_bytes = match base_oids.get(p) {
+                Some(oid) => cas.read_raw(oid).ok().map(|raw| raw.data),
+                None => None,
+            };
+
+            if m1.contains(p) {
+                let side1 = match entries1.get(p) {
+                    Some(e) => e.read_bytes(cas).ok(),
+                    None => None,
+                };
+                total_lines_churned +=
+                    Self::compute_side_churn(base_bytes.as_deref(), side1.as_deref());
             }
-            if let Some(b2) = files2.get(p) {
-                let t2 = String::from_utf8_lossy(b2);
-                for op in myers_diff(&base_text, &t2) {
-                    if op.kind != EditOpKind::Equal {
-                        total_lines_churned += 1;
-                    }
-                }
+
+            if m2.contains(p) {
+                let side2 = match entries2.get(p) {
+                    Some(e) => e.read_bytes(cas).ok(),
+                    None => None,
+                };
+                total_lines_churned +=
+                    Self::compute_side_churn(base_bytes.as_deref(), side2.as_deref());
             }
         }
 
@@ -158,7 +171,7 @@ impl EntropySubsystem {
             (m_intersect.len() as f64) / (m_union.len() as f64)
         };
 
-        // Sub-metric 3: T (Topological commit distance)
+        // Sub-metric 3: T (Topological commit distance via bounded shortest-path BFS)
         let graph = StoreCommitGraph::new(self.repo.cas().as_ref());
         let d1 = if let (Some(head), Some(base)) = (h1, report.lca_commit) {
             Self::commit_distance(&graph, &base, &head)
@@ -179,8 +192,12 @@ impl EntropySubsystem {
         // Weighted sum: 0.50 C + 0.25 F + 0.15 T + 0.10 L
         let mut total_entropy = 0.50 * c_score + 0.25 * f_score + 0.15 * t_score + 0.10 * l_score;
 
-        // Identity check: identical dimensions
-        let is_identical = h1 == h2 && files1 == files2;
+        // Identity check: identical dimensions (compare HEAD commits and projected OIDs)
+        let trees_identical = entries1.len() == entries2.len()
+            && entries1
+                .iter()
+                .all(|(p, e1)| entries2.get(p).map(VirtualFileEntry::oid) == Some(e1.oid()));
+        let is_identical = h1 == h2 && trees_identical;
         if is_identical {
             total_entropy = 0.0;
         } else if report.has_conflicts {
@@ -235,21 +252,33 @@ impl EntropySubsystem {
         })
     }
 
-    /// Computes shortest topological commit distance from base to head.
-    fn commit_distance(
-        graph: &StoreCommitGraph,
-        base: &daft_core::cas::ObjectId,
-        head: &daft_core::cas::ObjectId,
-    ) -> usize {
+    /// Computes exact shortest topological commit distance from `head` back to `base`
+    /// using bounded BFS (stops immediately upon reaching `base` without walking to root).
+    fn commit_distance(graph: &StoreCommitGraph, base: &ObjectId, head: &ObjectId) -> usize {
         if base == head {
             return 0;
         }
-        if let Ok(commits) = walk_commits(graph, &[*head]) {
-            if let Some(pos) = commits.iter().position(|oid| oid == base) {
-                return pos;
+
+        const MAX_VISITED: usize = 100_000;
+        let mut visited: HashSet<ObjectId> = HashSet::new();
+        let mut queue: VecDeque<(ObjectId, usize)> = VecDeque::new();
+
+        visited.insert(*head);
+        queue.push_back((*head, 0));
+
+        while let Some((curr, dist)) = queue.pop_front() {
+            if let Ok(commit) = graph.get_commit(&curr) {
+                for parent in &commit.parents {
+                    if parent == base {
+                        return dist + 1;
+                    }
+                    if visited.len() < MAX_VISITED && visited.insert(*parent) {
+                        queue.push_back((*parent, dist + 1));
+                    }
+                }
             }
-            return commits.len();
         }
-        0
+
+        visited.len().saturating_sub(1)
     }
 }

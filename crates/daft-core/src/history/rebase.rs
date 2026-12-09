@@ -3,6 +3,8 @@
 use super::cherry_pick::cherry_pick;
 use crate::error::DaftError;
 use crate::graph::{walk_commits, StoreCommitGraph};
+use crate::merge::checkout_tree;
+use crate::object::Commit;
 use crate::refs::ReferenceTarget;
 use crate::repo::Repository;
 use crate::worktree::reset::resolve_commit;
@@ -36,6 +38,27 @@ pub fn rebase(repo: &Repository, upstream: &str) -> Result<(), DaftError> {
         .collect();
 
     if todo_commits.is_empty() {
+        // Branch is strictly behind upstream -> fast-forward branch ref and checkout upstream!
+        if upstream_set.contains(&head_oid) {
+            let raw = cas.read_raw(&upstream_oid)?;
+            let commit = Commit::deserialize(&raw.data)?;
+            if let Some(workdir) = repo.workdir() {
+                let mut index = repo.index()?;
+                checkout_tree(cas.as_ref(), &commit.tree, workdir, &mut index)?;
+                index.write_to(&repo.index_path())?;
+            }
+            if let Some(branch_ref) = branch_name {
+                repo.refs().write_ref(
+                    &branch_ref,
+                    &ReferenceTarget::Direct(upstream_oid),
+                    None,
+                    None,
+                )?;
+                repo.set_head(&ReferenceTarget::Symbolic(branch_ref))?;
+            } else {
+                repo.set_head(&ReferenceTarget::Direct(upstream_oid))?;
+            }
+        }
         return Ok(());
     }
 

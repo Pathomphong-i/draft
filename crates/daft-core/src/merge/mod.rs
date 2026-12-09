@@ -11,7 +11,10 @@ use crate::diff::tree::flatten_tree;
 use crate::error::DaftError;
 use crate::graph::{all_merge_bases, is_ancestor};
 use crate::index::{Index, IndexEntry, IndexTime, Stage};
-use crate::object::{Commit, Signature};
+use crate::object::{Commit, FileMode, Signature};
+use crate::path_safety::{
+    remove_empty_parent_dirs, safe_resolve_worktree_path, write_file_nofollow,
+};
 use crate::refs::ReferenceTarget;
 use crate::repo::Repository;
 use std::fs;
@@ -38,7 +41,20 @@ pub fn get_signature() -> Signature {
     Signature::now(name, email)
 }
 
-/// Restores / writes a tree object to working directory and syncs the index.
+fn symlink_mtime(meta: &fs::Metadata) -> IndexTime {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| IndexTime {
+            sec: d.as_secs() as u32,
+            nsec: d.subsec_nanos(),
+        })
+        .unwrap_or_default()
+}
+
+/// Restores / writes a tree object to working directory and syncs the index safely.
+/// Enforces path traversal protection, refuses symlink ancestors, uses no-follow atomic
+/// file writes, cleans empty parent directories, and handles `SYMLINK`/`GITLINK` safely.
 pub fn checkout_tree(
     cas: &ObjectStore,
     tree_oid: &ObjectId,
@@ -48,14 +64,25 @@ pub fn checkout_tree(
     let mut tree_files = std::collections::BTreeMap::new();
     flatten_tree(cas, tree_oid, "", &mut tree_files)?;
 
-    // Remove deleted files from disk & index
+    // Validate all target paths up front before touching disk
+    let mut validated_writes = Vec::with_capacity(tree_files.len());
+    for (path, (mode, oid)) in &tree_files {
+        let (rel, full_path) = safe_resolve_worktree_path(workdir, Path::new(path))?;
+        validated_writes.push((rel, full_path, *mode, *oid));
+    }
+
+    // Remove deleted files from disk & index (and clean empty parent dirs)
     let mut paths_to_remove = Vec::new();
     for entry in index.entries() {
         if !tree_files.contains_key(&entry.path) {
             paths_to_remove.push(entry.path.clone());
-            let p = workdir.join(&entry.path);
-            if p.exists() {
-                let _ = fs::remove_file(&p);
+            if let Ok((_, full_p)) = safe_resolve_worktree_path(workdir, Path::new(&entry.path)) {
+                if let Ok(meta) = fs::symlink_metadata(&full_p) {
+                    if meta.file_type().is_file() || meta.file_type().is_symlink() {
+                        let _ = fs::remove_file(&full_p);
+                        remove_empty_parent_dirs(&full_p, workdir);
+                    }
+                }
             }
         }
     }
@@ -63,38 +90,73 @@ pub fn checkout_tree(
         index.remove_path(&p);
     }
 
-    // Write added / updated files
-    for (path, (mode, oid)) in tree_files {
+    // Write added / updated files safely
+    for (path, _full_path, mode, oid) in validated_writes {
+        // Re-check ancestor symlink safety right before writing (in case an earlier entry created a symlink)
+        let (_, full_path) = safe_resolve_worktree_path(workdir, Path::new(&path))?;
+
+        if mode.is_gitlink() {
+            if !full_path.exists() {
+                fs::create_dir_all(&full_path)?;
+            }
+            let meta = fs::symlink_metadata(&full_path)?;
+            let mut entry = IndexEntry::new(&path, oid, mode.0, Stage::Normal, 0)?;
+            entry.mtime = symlink_mtime(&meta);
+            index.add_entry(entry);
+            continue;
+        }
+
         let raw = cas.read_raw(&oid)?;
-        let full_path = workdir.join(&path);
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&full_path, &raw.data)?;
+
+        if mode.is_symlink() {
+            let link_target = std::str::from_utf8(&raw.data).map_err(|e| {
+                DaftError::Config(format!("Invalid UTF-8 in symlink '{}': {}", path, e))
+            })?;
+            if link_target.contains('\0') {
+                return Err(DaftError::Config(format!(
+                    "Symlink target for '{}' contains NUL byte",
+                    path
+                )));
+            }
+            // Unlink any existing file or symlink at destination before creating new symlink
+            if let Ok(meta) = fs::symlink_metadata(&full_path) {
+                if meta.file_type().is_file() || meta.file_type().is_symlink() {
+                    fs::remove_file(&full_path)?;
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(link_target, &full_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                write_file_nofollow(&full_path, &raw.data)?;
+            }
+            // Use symlink_metadata (never follow broken symlinks, never chmod symlinks!)
+            let meta = fs::symlink_metadata(&full_path)?;
+            let mut entry =
+                IndexEntry::new(&path, oid, mode.0, Stage::Normal, raw.data.len() as u32)?;
+            entry.mtime = symlink_mtime(&meta);
+            index.add_entry(entry);
+            continue;
+        }
+
+        // Regular or executable file: write atomically without following existing symlinks
+        write_file_nofollow(&full_path, &raw.data)?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if mode.is_executable() {
-                let _ = fs::set_permissions(&full_path, fs::Permissions::from_mode(0o755));
-            } else {
-                let _ = fs::set_permissions(&full_path, fs::Permissions::from_mode(0o644));
-            }
+            let perms = if mode.is_executable() { 0o755 } else { 0o644 };
+            let _ = fs::set_permissions(&full_path, fs::Permissions::from_mode(perms));
         }
 
-        let meta = fs::metadata(&full_path)?;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| IndexTime {
-                sec: d.as_secs() as u32,
-                nsec: d.subsec_nanos(),
-            })
-            .unwrap_or_default();
-
+        let meta = fs::symlink_metadata(&full_path)?;
         let mut entry = IndexEntry::new(&path, oid, mode.0, Stage::Normal, raw.data.len() as u32)?;
-        entry.mtime = mtime;
+        entry.mtime = symlink_mtime(&meta);
         index.add_entry(entry);
     }
 
@@ -138,11 +200,16 @@ pub fn merge_commits(
 
     // Check if fast-forward is possible (ours is ancestor of theirs)
     if is_ancestor(&graph, &ours_oid, theirs_oid)? {
-        // Fast-forward merge!
+        // Fast-forward merge: checkout tree and write index BEFORE advancing refs!
         let theirs_raw = cas.read_raw(theirs_oid)?;
         let theirs_commit = Commit::deserialize(&theirs_raw.data)?;
 
-        // Update branch ref or HEAD
+        if let Some(workdir) = repo.workdir() {
+            let mut index = repo.index()?;
+            checkout_tree(cas.as_ref(), &theirs_commit.tree, workdir, &mut index)?;
+            index.write_to(&repo.index_path())?;
+        }
+
         if let ReferenceTarget::Symbolic(target_name) = &head_ref.target {
             repo.refs().write_ref(
                 target_name,
@@ -152,13 +219,6 @@ pub fn merge_commits(
             )?;
         } else {
             repo.set_head(&ReferenceTarget::Direct(*theirs_oid))?;
-        }
-
-        // Checkout tree and update index
-        if let Some(workdir) = repo.workdir() {
-            let mut index = repo.index()?;
-            checkout_tree(cas.as_ref(), &theirs_commit.tree, workdir, &mut index)?;
-            index.write_to(&repo.index_path())?;
         }
 
         return Ok(MergeOutcome::FastForward {
@@ -191,7 +251,7 @@ pub fn merge_commits(
     )?;
 
     if !merge_result.has_conflicts() {
-        // Clean merge!
+        // Clean merge: create commit, checkout tree + write index BEFORE advancing branch refs!
         let merged_tree_oid = merge_result.write_clean_tree(cas.as_ref())?;
         let sig = get_signature();
         let default_msg = format!("Merge branch '{}'", theirs_name);
@@ -208,7 +268,12 @@ pub fn merge_commits(
         let raw_commit_obj = crate::cas::RawObject::new(ObjectType::Commit, new_commit_raw);
         let new_commit_oid = cas.write_raw(&raw_commit_obj)?;
 
-        // Update branch ref or HEAD
+        if let Some(workdir) = repo.workdir() {
+            let mut index = repo.index()?;
+            checkout_tree(cas.as_ref(), &merged_tree_oid, workdir, &mut index)?;
+            index.write_to(&repo.index_path())?;
+        }
+
         if let ReferenceTarget::Symbolic(target_name) = &head_ref.target {
             repo.refs().write_ref(
                 target_name,
@@ -218,13 +283,6 @@ pub fn merge_commits(
             )?;
         } else {
             repo.set_head(&ReferenceTarget::Direct(new_commit_oid))?;
-        }
-
-        // Checkout tree and update index
-        if let Some(workdir) = repo.workdir() {
-            let mut index = repo.index()?;
-            checkout_tree(cas.as_ref(), &merged_tree_oid, workdir, &mut index)?;
-            index.write_to(&repo.index_path())?;
         }
 
         // Clean up MERGE_HEAD if any
@@ -247,32 +305,78 @@ pub fn merge_commits(
             DaftError::Config("Cannot perform conflicted merge in bare repository".into())
         })?;
 
-        // Write clean files
+        // Remove files cleanly deleted by `theirs` (present in index but absent from both clean & conflicted)
+        let mut deleted_paths = Vec::new();
+        for entry in index.entries() {
+            if !merge_result.clean_files.contains_key(&entry.path)
+                && !merge_result.conflicted_files.contains_key(&entry.path)
+            {
+                deleted_paths.push(entry.path.clone());
+            }
+        }
+        deleted_paths.sort();
+        deleted_paths.dedup();
+        for del_path in deleted_paths {
+            index.remove_path(&del_path);
+            if let Ok((_, full_p)) = safe_resolve_worktree_path(workdir, Path::new(&del_path)) {
+                if let Ok(meta) = fs::symlink_metadata(&full_p) {
+                    if meta.file_type().is_file() || meta.file_type().is_symlink() {
+                        let _ = fs::remove_file(&full_p);
+                        remove_empty_parent_dirs(&full_p, workdir);
+                    }
+                }
+            }
+        }
+
+        // Write clean files safely
         for (path, (mode, oid)) in &merge_result.clean_files {
+            let (_, full_path) = safe_resolve_worktree_path(workdir, Path::new(path))?;
+            if mode.is_gitlink() {
+                if !full_path.exists() {
+                    fs::create_dir_all(&full_path)?;
+                }
+                index.add_entry(IndexEntry::new(path, *oid, mode.0, Stage::Normal, 0)?);
+                continue;
+            }
             let raw = cas.read_raw(oid)?;
-            let full_path = workdir.join(path);
             if let Some(p) = full_path.parent() {
                 fs::create_dir_all(p)?;
             }
-            fs::write(&full_path, &raw.data)?;
-            index.add_entry(IndexEntry::new(
-                path,
-                *oid,
-                mode.0,
-                Stage::Normal,
-                raw.data.len() as u32,
-            )?);
+            write_file_nofollow(&full_path, &raw.data)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = if mode.is_executable() { 0o755 } else { 0o644 };
+                let _ = fs::set_permissions(&full_path, fs::Permissions::from_mode(perms));
+            }
+            let meta = fs::symlink_metadata(&full_path)?;
+            let mut entry =
+                IndexEntry::new(path, *oid, mode.0, Stage::Normal, raw.data.len() as u32)?;
+            entry.mtime = symlink_mtime(&meta);
+            index.add_entry(entry);
         }
 
-        // Write conflicted files and stages
+        // Write conflicted files and stages safely
         let mut conflicting_paths = Vec::new();
         for (path, conf) in &merge_result.conflicted_files {
             conflicting_paths.push(path.clone());
-            let full_path = workdir.join(path);
+            let (_, full_path) = safe_resolve_worktree_path(workdir, Path::new(path))?;
             if let Some(p) = full_path.parent() {
-                fs::create_dir_all(p)?;
+                // If an existing regular file blocks a D/F conflict parent dir, skip creating subdir over it
+                if fs::symlink_metadata(p)
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false)
+                {
+                    // Record conflict stages in index without crashing on D/F write
+                } else {
+                    fs::create_dir_all(p)?;
+                    if !full_path.is_dir() {
+                        write_file_nofollow(&full_path, conf.marker_content.as_bytes())?;
+                    }
+                }
+            } else if !full_path.is_dir() {
+                write_file_nofollow(&full_path, conf.marker_content.as_bytes())?;
             }
-            fs::write(&full_path, conf.marker_content.as_bytes())?;
 
             // Remove normal stage if any
             index.remove_path(path);
@@ -281,19 +385,25 @@ pub fn merge_commits(
                 index.add_entry(IndexEntry::new(
                     path,
                     base_oid,
-                    0o100644,
+                    FileMode::REGULAR.0,
                     Stage::Ancestor,
                     0,
                 )?);
             }
             if let Some(ours_oid) = conf.ours {
-                index.add_entry(IndexEntry::new(path, ours_oid, 0o100644, Stage::Ours, 0)?);
+                index.add_entry(IndexEntry::new(
+                    path,
+                    ours_oid,
+                    FileMode::REGULAR.0,
+                    Stage::Ours,
+                    0,
+                )?);
             }
             if let Some(theirs_oid) = conf.theirs {
                 index.add_entry(IndexEntry::new(
                     path,
                     theirs_oid,
-                    0o100644,
+                    FileMode::REGULAR.0,
                     Stage::Theirs,
                     0,
                 )?);

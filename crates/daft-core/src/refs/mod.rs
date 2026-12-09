@@ -6,7 +6,7 @@ pub mod validate;
 pub use lock::RefLock;
 pub use manager::RefManager;
 pub use peel::peel_reference;
-pub use validate::validate_ref_name;
+pub use validate::{validate_full_ref_path, validate_ref_name};
 
 use crate::cas::ObjectId;
 use crate::error::RefError;
@@ -29,6 +29,7 @@ impl ReferenceTarget {
                     "empty symbolic target".to_string(),
                 ));
             }
+            validate_full_ref_path(target)?;
             Ok(ReferenceTarget::Symbolic(target.to_string()))
         } else {
             let oid = ObjectId::from_hex(trimmed).map_err(|_| {

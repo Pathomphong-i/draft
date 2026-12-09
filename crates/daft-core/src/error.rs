@@ -33,6 +33,9 @@ pub enum IndexError {
 
     #[error("Invalid path in index entry: {0}")]
     InvalidPath(String),
+
+    #[error("Corrupt index: {0}")]
+    Corrupt(String),
 }
 
 #[derive(Error, Debug)]
@@ -73,6 +76,9 @@ pub enum ReflogError {
 
     #[error("CAS error in reflog: {0}")]
     Cas(#[from] CasError),
+
+    #[error("Ref error in reflog: {0}")]
+    Ref(#[from] RefError),
 }
 
 #[derive(Error, Debug)]

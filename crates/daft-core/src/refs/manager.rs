@@ -1,6 +1,6 @@
 use super::lock::RefLock;
 use super::peel::peel_reference;
-use super::validate::validate_ref_name;
+use super::validate::validate_full_ref_path;
 use super::{Reference, ReferenceTarget};
 use crate::cas::ObjectId;
 use crate::error::RefError;
@@ -34,6 +34,7 @@ impl RefManager {
     }
 
     pub fn read_ref(&self, name: &str) -> Result<Reference, RefError> {
+        validate_full_ref_path(name)?;
         let path = self.ref_path(name);
         if !path.exists() {
             return Err(RefError::RefNotFound(name.to_string()));
@@ -53,8 +54,9 @@ impl RefManager {
         expected_old: Option<&ReferenceTarget>,
         log_entry: Option<&ReflogEntry>,
     ) -> Result<(), RefError> {
-        if name != "HEAD" {
-            validate_ref_name(name)?;
+        validate_full_ref_path(name)?;
+        if let ReferenceTarget::Symbolic(sym) = target {
+            validate_full_ref_path(sym)?;
         }
 
         let path = self.ref_path(name);
@@ -78,7 +80,7 @@ impl RefManager {
         if name == "HEAD" {
             return Err(RefError::InvalidRefName("cannot delete HEAD".to_string()));
         }
-        validate_ref_name(name)?;
+        validate_full_ref_path(name)?;
         let path = self.ref_path(name);
         if !path.exists() {
             return Err(RefError::RefNotFound(name.to_string()));
@@ -94,8 +96,13 @@ impl RefManager {
     }
 
     pub fn list_refs(&self, prefix: &str) -> Result<Vec<Reference>, RefError> {
+        let normalized = prefix.trim_end_matches('/');
+        if normalized != "refs" {
+            validate_full_ref_path(normalized)?;
+        }
+
         let mut results = Vec::new();
-        let search_dir = self.dft_dir.join(prefix);
+        let search_dir = self.dft_dir.join(normalized);
         if !search_dir.exists() {
             return Ok(results);
         }

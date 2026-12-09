@@ -5,16 +5,18 @@ use crate::cli::{
 use crate::error::CliError;
 use crate::output::print_output;
 use daft_awareness::{
-    parse_ttl_string, EntropySubsystem, ForeseeSubsystem, ObserveSubsystem, RadarSubsystem,
-    TerritoryManager,
+    parse_ttl_string, EntropySubsystem, ForeseeSubsystem, ObserveSubsystem, RadarEvent,
+    RadarSubsystem, TerritoryManager,
 };
 use daft_core::diff::format_unified_diff;
 use daft_core::Repository;
 use daft_dimension::DimensionManager;
 use serde::Serialize;
 use std::env;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 // ----------------------------------------------------------------------------
 // Observe
@@ -184,6 +186,56 @@ pub fn execute_radar(args: RadarArgs, json: bool) -> Result<(), CliError> {
     let repo = Arc::new(Repository::discover(&cwd)?);
     let radar = RadarSubsystem::new(Arc::clone(&repo));
 
+    if args.watch {
+        let (rx, _handle) = radar
+            .watch(Duration::from_millis(500), 2)
+            .map_err(|e| CliError::General(e.to_string()))?;
+        if !json {
+            println!("Watching cross-dimension radar activity (Ctrl+C to stop)...");
+            let _ = std::io::stdout().flush();
+        }
+        while let Ok(event) = rx.recv() {
+            if json {
+                if let Ok(line) = serde_json::to_string(&event) {
+                    println!("{}", line);
+                }
+            } else {
+                match event {
+                    RadarEvent::HotZoneEntered {
+                        path,
+                        dimensions,
+                        touch_count,
+                    } => {
+                        println!(
+                            "[HOT ZONE] {} (modified in {} dimensions: {})",
+                            path.display(),
+                            touch_count,
+                            dimensions.join(", ")
+                        );
+                    }
+                    RadarEvent::HotZoneCleared {
+                        path,
+                        remaining_dimensions,
+                    } => {
+                        println!(
+                            "[CLEARED]  {} (remaining: {})",
+                            path.display(),
+                            remaining_dimensions.join(", ")
+                        );
+                    }
+                    RadarEvent::FileModified { dimension, path } => {
+                        println!("[MODIFIED] [{}] {}", dimension, path.display());
+                    }
+                    RadarEvent::FileReverted { dimension, path } => {
+                        println!("[REVERTED] [{}] {}", dimension, path.display());
+                    }
+                }
+            }
+            let _ = std::io::stdout().flush();
+        }
+        return Ok(());
+    }
+
     let report = radar
         .scan(2)
         .map_err(|e| CliError::General(e.to_string()))?;
@@ -279,7 +331,7 @@ pub fn execute_foresee(args: ForeseeArgs, json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
-pub fn execute_overlap(_args: OverlapArgs, json: bool) -> Result<(), CliError> {
+pub fn execute_overlap(args: OverlapArgs, json: bool) -> Result<(), CliError> {
     let cwd = env::current_dir()?;
     let repo = Arc::new(Repository::discover(&cwd)?);
     let radar = RadarSubsystem::new(Arc::clone(&repo));
@@ -288,12 +340,25 @@ pub fn execute_overlap(_args: OverlapArgs, json: bool) -> Result<(), CliError> {
         .scan(2)
         .map_err(|e| CliError::General(e.to_string()))?;
 
+    let filtered: Vec<_> = if let Some(ref d1) = args.dim1 {
+        let d2 = args.dim2.as_deref().unwrap_or("mainline");
+        report
+            .hot_zones
+            .into_iter()
+            .filter(|act| {
+                act.dimensions.iter().any(|d| d == d1) && act.dimensions.iter().any(|d| d == d2)
+            })
+            .collect()
+    } else {
+        report.hot_zones
+    };
+
     if json {
-        print_output(true, &report.hot_zones, "");
+        print_output(true, &filtered, "");
         return Ok(());
     }
 
-    for act in &report.hot_zones {
+    for act in &filtered {
         println!(
             "{}\t[concurrently modified in {} dimensions]",
             act.path.display(),
@@ -361,8 +426,8 @@ pub struct TerritoryJsonOutput {
 
 pub fn execute_claim(args: ClaimArgs, json: bool) -> Result<(), CliError> {
     let cwd = env::current_dir()?;
-    let repo = Repository::discover(&cwd)?;
-    let dim_mgr = DimensionManager::new(Arc::new(Repository::discover(&cwd)?));
+    let repo = Arc::new(Repository::discover(&cwd)?);
+    let dim_mgr = DimensionManager::new(Arc::clone(&repo));
     let claiming_dim = args
         .dimension
         .unwrap_or_else(|| dim_mgr.current_dimension_name());

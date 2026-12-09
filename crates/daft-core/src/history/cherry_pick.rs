@@ -56,6 +56,13 @@ pub fn cherry_pick(repo: &Repository, rev: &str) -> Result<ObjectId, DaftError> 
     let raw_obj = RawObject::new(ObjectType::Commit, serialized);
     let new_oid = repo.cas().write_raw(&raw_obj)?;
 
+    // Checkout tree & update index BEFORE advancing branch ref or HEAD
+    if let Some(workdir) = repo.workdir() {
+        let mut index = repo.index()?;
+        checkout_tree(repo.cas().as_ref(), &merged_tree, workdir, &mut index)?;
+        index.write_to(&repo.index_path())?;
+    }
+
     // Update branch ref or HEAD
     let head_ref = repo.head()?;
     if let ReferenceTarget::Symbolic(sym) = &head_ref.target {
@@ -63,12 +70,6 @@ pub fn cherry_pick(repo: &Repository, rev: &str) -> Result<ObjectId, DaftError> 
             .write_ref(sym, &ReferenceTarget::Direct(new_oid), None, None)?;
     } else {
         repo.set_head(&ReferenceTarget::Direct(new_oid))?;
-    }
-
-    if let Some(workdir) = repo.workdir() {
-        let mut index = repo.index()?;
-        checkout_tree(repo.cas().as_ref(), &merged_tree, workdir, &mut index)?;
-        index.write_to(&repo.index_path())?;
     }
 
     Ok(new_oid)

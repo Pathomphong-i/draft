@@ -1,6 +1,7 @@
 //! 3-way line-level text merge algorithm with conflict markers.
+//! Preserves exact line terminators (CRLF `\r\n`, LF `\n`, and missing trailing newlines).
 
-use crate::diff::myers::{myers_diff, EditOpKind};
+use crate::diff::myers::{myers_diff, split_lines, EditOpKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextMergeResult {
@@ -14,7 +15,7 @@ struct LineChange {
     base_start: usize,
     /// Number of lines in base replaced (0 for pure insertion)
     base_count: usize,
-    /// Replacement lines
+    /// Replacement lines (preserving exact original line terminators)
     lines: Vec<String>,
 }
 
@@ -42,11 +43,8 @@ fn extract_changes(base_text: &str, other_text: &str) -> Vec<LineChange> {
                     base_pos += 1;
                 }
                 EditOpKind::Insert => {
-                    let mut s = ops[i].text.to_string();
-                    if !s.ends_with('\n') {
-                        s.push('\n');
-                    }
-                    replacement.push(s);
+                    // Preserve exact line terminator (CRLF, LF, or no trailing newline)
+                    replacement.push(ops[i].text.to_string());
                 }
                 EditOpKind::Equal => unreachable!(),
             }
@@ -93,7 +91,8 @@ pub fn merge_text_3way(
         };
     }
 
-    let base_lines: Vec<String> = base.lines().map(|l| format!("{}\n", l)).collect();
+    // Use newline-preserving line splitting for base so CRLF and missing trailing newlines are preserved
+    let base_lines: Vec<String> = split_lines(base).into_iter().map(String::from).collect();
 
     let changes_a = extract_changes(base, ours);
     let changes_b = extract_changes(base, theirs);
@@ -222,13 +221,22 @@ pub fn merge_text_3way(
             } else {
                 // Conflict!
                 has_conflicts = true;
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
                 out.push_str(&format!("<<<<<<< {}\n", ours_label));
                 for l in &a_lines {
                     out.push_str(l);
                 }
+                if !a_lines.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
                 out.push_str("=======\n");
                 for l in &b_lines {
                     out.push_str(l);
+                }
+                if !b_lines.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
                 }
                 out.push_str(&format!(">>>>>>> {}\n", theirs_label));
             }

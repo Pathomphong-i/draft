@@ -2,6 +2,7 @@
 
 use crate::error::DaftError;
 use crate::index::IndexEntry;
+use crate::path_safety::{remove_empty_parent_dirs, safe_resolve_worktree_path};
 use crate::repo::Repository;
 use std::fs;
 use std::path::Path;
@@ -17,35 +18,26 @@ pub fn move_path(
         .ok_or_else(|| DaftError::Config("Cannot move files in a bare repository".into()))?;
     let mut index = repo.index()?;
 
-    let src_rel = if source.is_absolute() {
-        source
-            .strip_prefix(workdir)
-            .map_err(|_| DaftError::Config("Source path is outside repository".into()))?
-            .to_string_lossy()
-            .replace('\\', "/")
-    } else {
-        source.to_string_lossy().replace('\\', "/")
-    };
-
-    let tgt_rel = if target.is_absolute() {
-        target
-            .strip_prefix(workdir)
-            .map_err(|_| DaftError::Config("Target path is outside repository".into()))?
-            .to_string_lossy()
-            .replace('\\', "/")
-    } else {
-        target.to_string_lossy().replace('\\', "/")
-    };
+    let (src_rel, full_src) = safe_resolve_worktree_path(workdir, source)?;
+    let (tgt_rel, full_tgt) = safe_resolve_worktree_path(workdir, target)?;
 
     let existing_entry = index
         .find_entry(&src_rel, crate::index::Stage::Normal)
         .cloned()
         .ok_or_else(|| DaftError::Config(format!("bad source, source={}", src_rel)))?;
 
-    let full_src = workdir.join(&src_rel);
-    let full_tgt = workdir.join(&tgt_rel);
+    if src_rel == tgt_rel {
+        return Ok(());
+    }
 
-    if full_tgt.exists() && !force {
+    if fs::symlink_metadata(&full_src).is_err() {
+        return Err(DaftError::Config(format!(
+            "source file does not exist on disk: {}",
+            src_rel
+        )));
+    }
+
+    if fs::symlink_metadata(&full_tgt).is_ok() && !force {
         return Err(DaftError::Config(format!(
             "destination exists, source={}, destination={}",
             src_rel, tgt_rel
@@ -57,6 +49,7 @@ pub fn move_path(
     }
 
     fs::rename(&full_src, &full_tgt)?;
+    remove_empty_parent_dirs(&full_src, workdir);
 
     index.remove_path(&src_rel);
     let mut new_entry = IndexEntry::new(

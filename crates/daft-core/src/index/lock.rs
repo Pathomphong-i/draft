@@ -10,12 +10,15 @@ pub struct IndexLock {
     target_path: PathBuf,
     lock_path: PathBuf,
     writer: Option<BufWriter<File>>,
+    written: bool,
     committed: bool,
 }
 
 impl IndexLock {
     pub fn acquire(index_path: &Path) -> Result<Self, IndexError> {
-        let lock_path = PathBuf::from(format!("{}.lock", index_path.display()));
+        let mut lock_os = index_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
 
         let file = OpenOptions::new()
             .write(true)
@@ -33,6 +36,7 @@ impl IndexLock {
             target_path: index_path.to_path_buf(),
             lock_path,
             writer: Some(BufWriter::new(file)),
+            written: false,
             committed: false,
         })
     }
@@ -101,14 +105,24 @@ impl IndexLock {
         let file = writer.get_ref();
         file.sync_all()?;
 
+        self.written = true;
         Ok(())
     }
 
     pub fn commit(mut self) -> Result<(), IndexError> {
+        if !self.written {
+            return Err(IndexError::Corrupt(
+                "cannot commit index lock without writing index first".into(),
+            ));
+        }
+
         // Drop writer to flush & close file handle before renaming
         drop(self.writer.take());
 
         std::fs::rename(&self.lock_path, &self.target_path)?;
+        if let Some(parent) = self.target_path.parent() {
+            let _ = File::open(parent).and_then(|d| d.sync_all());
+        }
         self.committed = true;
         Ok(())
     }
@@ -117,6 +131,7 @@ impl IndexLock {
 impl Drop for IndexLock {
     fn drop(&mut self) {
         if !self.committed {
+            drop(self.writer.take());
             let _ = std::fs::remove_file(&self.lock_path);
         }
     }

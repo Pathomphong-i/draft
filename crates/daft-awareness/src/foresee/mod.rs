@@ -1,5 +1,5 @@
 use crate::error::AwarenessError;
-use crate::observe::ObserveSubsystem;
+use crate::observe::{ObserveSubsystem, VirtualFileEntry};
 use daft_core::cas::ObjectId;
 use daft_core::diff::binary::is_binary;
 use daft_core::diff::myers::{myers_diff, EditOpKind};
@@ -48,10 +48,22 @@ pub struct ForeseeReport {
     pub severity_score: f64,
 }
 
+/// Internal prediction output accompanied by the already-computed lazy tree projections
+/// so `EntropySubsystem` can reuse them without re-walking trees or workspaces.
+pub(crate) struct ForeseeContext {
+    pub report: ForeseeReport,
+    pub h1: Option<ObjectId>,
+    pub h2: Option<ObjectId>,
+    pub base_oids: BTreeMap<String, ObjectId>,
+    pub entries1: BTreeMap<String, VirtualFileEntry>,
+    pub entries2: BTreeMap<String, VirtualFileEntry>,
+}
+
 #[derive(Debug, Clone)]
 struct DiffHunk {
     base_start: usize,
     base_end: usize,
+    is_pure_insertion: bool,
     new_start: usize,
     new_end: usize,
     inserted_lines: Vec<String>,
@@ -70,6 +82,7 @@ struct ActiveHunk {
 
 impl ActiveHunk {
     fn into_diff_hunk(self) -> DiffHunk {
+        let is_pure_insertion = self.deleted_base_start.is_none();
         let (base_start, base_end) = match (self.deleted_base_start, self.deleted_base_end) {
             (Some(s), Some(e)) => (s, e),
             _ => (self.anchor_base, self.anchor_base),
@@ -81,6 +94,7 @@ impl ActiveHunk {
         DiffHunk {
             base_start,
             base_end,
+            is_pure_insertion,
             new_start,
             new_end,
             inserted_lines: self.inserted_lines,
@@ -99,6 +113,16 @@ impl ForeseeSubsystem {
 
     /// Predicts 3-way merge conflicts between two dimensions with in-flight dirty projection.
     pub fn predict(&self, dim1: &str, dim2: &str) -> Result<ForeseeReport, AwarenessError> {
+        Ok(self.predict_with_context(dim1, dim2)?.report)
+    }
+
+    /// Predicts conflicts lazily by comparing OIDs first and loading blob bytes only for
+    /// files modified differently on both sides.
+    pub(crate) fn predict_with_context(
+        &self,
+        dim1: &str,
+        dim2: &str,
+    ) -> Result<ForeseeContext, AwarenessError> {
         let observe = ObserveSubsystem::new(Arc::clone(&self.repo));
 
         let dim1_repo = DimensionRepository::for_dimension(Arc::clone(&self.repo), dim1)?;
@@ -115,8 +139,8 @@ impl ForeseeSubsystem {
             _ => None,
         };
 
-        // 1. Base files from LCA
-        let mut base_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        // 1. Base file OIDs from LCA (lazy: no blob decompression until needed)
+        let mut base_oids: BTreeMap<String, ObjectId> = BTreeMap::new();
         if let Some(base_oid) = lca {
             if let Ok(raw) = self.repo.cas().read_raw(&base_oid) {
                 if let Ok(commit) = Commit::deserialize(&raw.data) {
@@ -124,107 +148,138 @@ impl ForeseeSubsystem {
                     let _ =
                         flatten_tree(self.repo.cas().as_ref(), &commit.tree, "", &mut base_tree);
                     for (path, (_mode, oid)) in base_tree {
-                        if let Ok(blob) = self.repo.cas().read_raw(&oid) {
-                            base_files.insert(path, blob.data);
-                        }
+                        base_oids.insert(path, oid);
                     }
                 }
             }
         }
 
-        // 2. Virtual projections
-        let files1 = observe.get_dimension_virtual_files(dim1)?;
-        let files2 = observe.get_dimension_virtual_files(dim2)?;
+        // 2. Lazy virtual projections
+        let entries1 = observe.get_dimension_virtual_entries(dim1)?;
+        let entries2 = observe.get_dimension_virtual_entries(dim2)?;
 
         let mut all_paths = BTreeSet::new();
-        all_paths.extend(base_files.keys().cloned());
-        all_paths.extend(files1.keys().cloned());
-        all_paths.extend(files2.keys().cloned());
+        all_paths.extend(base_oids.keys().cloned());
+        all_paths.extend(entries1.keys().cloned());
+        all_paths.extend(entries2.keys().cloned());
 
+        let cas = self.repo.cas().as_ref();
         let mut clean_file_count = 0;
         let mut conflicting_files = Vec::new();
         let mut conflict_hunks = Vec::new();
 
         for path in all_paths {
             let p_buf = PathBuf::from(&path);
-            let base_bytes = base_files.get(&path).map(|v| v.as_slice());
-            let d1_bytes = files1.get(&path).map(|v| v.as_slice());
-            let d2_bytes = files2.get(&path).map(|v| v.as_slice());
+            let base_oid = base_oids.get(&path).copied();
+            let e1 = entries1.get(&path);
+            let e2 = entries2.get(&path);
+            let d1_oid = e1.map(VirtualFileEntry::oid);
+            let d2_oid = e2.map(VirtualFileEntry::oid);
 
-            // Case 1: D1 and D2 have identical content
-            if d1_bytes == d2_bytes {
+            // Fast OID-level short-circuits: never load unchanged or identically-changed blobs into RAM
+            if d1_oid == d2_oid || d2_oid == base_oid || d1_oid == base_oid {
                 clean_file_count += 1;
                 continue;
             }
 
-            // Case 2: Only D1 changed relative to base
-            if d2_bytes == base_bytes {
-                clean_file_count += 1;
-                continue;
-            }
-
-            // Case 3: Only D2 changed relative to base
-            if d1_bytes == base_bytes {
-                clean_file_count += 1;
-                continue;
-            }
-
-            // Case 4: Both modified differently
-            match (base_bytes, d1_bytes, d2_bytes) {
-                (None, Some(b1), Some(b2)) => {
-                    // Add/Add conflict
+            // Both sides diverged differently relative to base; lazily read bytes now
+            match (base_oid, e1, e2) {
+                (None, Some(entry1), Some(entry2)) => {
+                    let b1 = entry1.read_bytes(cas)?;
+                    let b2 = entry2.read_bytes(cas)?;
                     conflicting_files.push(p_buf.clone());
-                    conflict_hunks.push(ConflictHunk {
-                        path: p_buf,
-                        conflict_type: ConflictType::AddAddConflict,
-                        base_range: 0..0,
-                        ours_range: 0..b1.len(),
-                        theirs_range: 0..b2.len(),
-                        ours_lines: String::from_utf8_lossy(b1)
+
+                    if is_binary(&b1) || is_binary(&b2) {
+                        conflict_hunks.push(ConflictHunk {
+                            path: p_buf,
+                            conflict_type: ConflictType::BinaryCollision,
+                            base_range: 0..0,
+                            ours_range: 0..0,
+                            theirs_range: 0..0,
+                            ours_lines: vec!["<binary>".to_string()],
+                            theirs_lines: vec!["<binary>".to_string()],
+                        });
+                    } else {
+                        let ours_lines: Vec<String> = String::from_utf8_lossy(&b1)
                             .lines()
                             .map(String::from)
-                            .collect(),
-                        theirs_lines: String::from_utf8_lossy(b2)
+                            .collect();
+                        let theirs_lines: Vec<String> = String::from_utf8_lossy(&b2)
                             .lines()
                             .map(String::from)
-                            .collect(),
-                    });
+                            .collect();
+                        let ours_len = ours_lines.len();
+                        let theirs_len = theirs_lines.len();
+
+                        conflict_hunks.push(ConflictHunk {
+                            path: p_buf,
+                            conflict_type: ConflictType::AddAddConflict,
+                            base_range: 0..0,
+                            ours_range: 0..ours_len,
+                            theirs_range: 0..theirs_len,
+                            ours_lines,
+                            theirs_lines,
+                        });
+                    }
                 }
-                (Some(_), None, Some(b2)) => {
+                (Some(_), None, Some(entry2)) => {
                     // D1 deleted, D2 modified
+                    let b2 = entry2.read_bytes(cas)?;
                     conflicting_files.push(p_buf.clone());
+
+                    let (theirs_range, theirs_lines) = if is_binary(&b2) {
+                        (0..0, vec!["<binary>".to_string()])
+                    } else {
+                        let lines: Vec<String> = String::from_utf8_lossy(&b2)
+                            .lines()
+                            .map(String::from)
+                            .collect();
+                        let len = lines.len();
+                        (0..len, lines)
+                    };
+
                     conflict_hunks.push(ConflictHunk {
                         path: p_buf,
                         conflict_type: ConflictType::DeleteModifyConflict,
                         base_range: 0..0,
                         ours_range: 0..0,
-                        theirs_range: 0..b2.len(),
+                        theirs_range,
                         ours_lines: Vec::new(),
-                        theirs_lines: String::from_utf8_lossy(b2)
-                            .lines()
-                            .map(String::from)
-                            .collect(),
+                        theirs_lines,
                     });
                 }
-                (Some(_), Some(b1), None) => {
+                (Some(_), Some(entry1), None) => {
                     // D1 modified, D2 deleted
+                    let b1 = entry1.read_bytes(cas)?;
                     conflicting_files.push(p_buf.clone());
+
+                    let (ours_range, ours_lines) = if is_binary(&b1) {
+                        (0..0, vec!["<binary>".to_string()])
+                    } else {
+                        let lines: Vec<String> = String::from_utf8_lossy(&b1)
+                            .lines()
+                            .map(String::from)
+                            .collect();
+                        let len = lines.len();
+                        (0..len, lines)
+                    };
+
                     conflict_hunks.push(ConflictHunk {
                         path: p_buf,
                         conflict_type: ConflictType::ModifyDeleteConflict,
                         base_range: 0..0,
-                        ours_range: 0..b1.len(),
+                        ours_range,
                         theirs_range: 0..0,
-                        ours_lines: String::from_utf8_lossy(b1)
-                            .lines()
-                            .map(String::from)
-                            .collect(),
+                        ours_lines,
                         theirs_lines: Vec::new(),
                     });
                 }
-                (Some(base), Some(b1), Some(b2)) => {
-                    // Both modified
-                    if is_binary(base) || is_binary(b1) || is_binary(b2) {
+                (Some(b_oid), Some(entry1), Some(entry2)) => {
+                    let base = cas.read_raw(&b_oid)?.data;
+                    let b1 = entry1.read_bytes(cas)?;
+                    let b2 = entry2.read_bytes(cas)?;
+
+                    if is_binary(&base) || is_binary(&b1) || is_binary(&b2) {
                         conflicting_files.push(p_buf.clone());
                         conflict_hunks.push(ConflictHunk {
                             path: p_buf,
@@ -236,9 +291,9 @@ impl ForeseeSubsystem {
                             theirs_lines: vec!["<binary>".to_string()],
                         });
                     } else {
-                        let text_base = String::from_utf8_lossy(base);
-                        let text_1 = String::from_utf8_lossy(b1);
-                        let text_2 = String::from_utf8_lossy(b2);
+                        let text_base = String::from_utf8_lossy(&base);
+                        let text_1 = String::from_utf8_lossy(&b1);
+                        let text_2 = String::from_utf8_lossy(&b2);
 
                         let hunks1 = Self::extract_diff_hunks(&text_base, &text_1);
                         let hunks2 = Self::extract_diff_hunks(&text_base, &text_2);
@@ -271,7 +326,7 @@ impl ForeseeSubsystem {
             0.0
         };
 
-        Ok(ForeseeReport {
+        let report = ForeseeReport {
             dim1: dim1.to_string(),
             dim2: dim2.to_string(),
             lca_commit: lca,
@@ -281,6 +336,15 @@ impl ForeseeSubsystem {
             conflicting_files,
             conflict_hunks,
             severity_score,
+        };
+
+        Ok(ForeseeContext {
+            report,
+            h1,
+            h2,
+            base_oids,
+            entries1,
+            entries2,
         })
     }
 
@@ -348,7 +412,7 @@ impl ForeseeSubsystem {
         hunks
     }
 
-    /// Checks if two sets of diff hunks intersect on base line ranges.
+    /// Checks if two sets of diff hunks intersect on base line ranges with divergent edits.
     fn detect_overlapping_hunks(
         path: &Path,
         hunks1: &[DiffHunk],
@@ -369,7 +433,19 @@ impl ForeseeSubsystem {
                     overlap_start <= overlap_end
                 };
 
-                if is_overlapping && h1.inserted_lines != h2.inserted_lines {
+                let edits_differ = (
+                    h1.base_start,
+                    h1.base_end,
+                    h1.is_pure_insertion,
+                    &h1.inserted_lines,
+                ) != (
+                    h2.base_start,
+                    h2.base_end,
+                    h2.is_pure_insertion,
+                    &h2.inserted_lines,
+                );
+
+                if is_overlapping && edits_differ {
                     conflicts.push(ConflictHunk {
                         path: path.to_path_buf(),
                         conflict_type: ConflictType::TextOverlap,

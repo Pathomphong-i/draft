@@ -13,8 +13,9 @@
 [![Sponsor on GitHub](https://img.shields.io/badge/Sponsor_Us-GitHub%20Sponsors-ff69b4.svg)](https://github.com/open-source/sponsors)
 [![GitHub Stars](https://img.shields.io/github/stars/Pathomphong-i/draft?style=social)](https://github.com/Pathomphong-i/draft)
 [![Status: Active Development](https://img.shields.io/badge/Status-Active%20Development-blue.svg)](#)
-[![Performance: CoW Reflink](https://img.shields.io/badge/Cloning-0.06s%20%2F%2010%2C000%20files-cyan.svg)](#)
-[![Architecture: Lock-Free CAS](https://img.shields.io/badge/Storage-SHA--256%20CAS-purple.svg)](#)
+[![Performance: CoW Reflink](https://img.shields.io/badge/CoW_Workspace-APFS%20clonefile%20%2F%20FICLONE-cyan.svg)](#)
+[![Architecture: Lock-Free CAS](https://img.shields.io/badge/Storage-Verified%20SHA--256%20CAS-purple.svg)](#)
+[![Tests: 490 Passing](https://img.shields.io/badge/Tests-490%20Passing%20%7C%200%20Warnings-brightgreen.svg)](#)
 [![Web Platform: DraftMultiverse](https://img.shields.io/badge/GUI-DraftMultiverse-violet.svg)](https://pathomphong-i.github.io/draft/)
 
 > *"In classical philosophy, Chronos (Χρόνος) forces all actions into a single linear sequence. In Draft, Kairos (Καιρός) lets parallel minds build concurrently until the opportune moment of convergence."*
@@ -73,13 +74,13 @@ When Git was introduced in 2005, version control was designed around mailing lis
 
 Git is the gold standard for human software collaboration, but autonomous AI agents introduce a fundamentally new operational paradigm:
 
-1. **Parallel Execution (vs. Serial Staging)**: Humans naturally focus on one task at a time, switching branches sequentially. Autonomous AI agents, however, work best when deployed concurrently in swarms (e.g., frontend, backend, test generation, and migrations simultaneously). Traditional single-checkout models require multiple full directory clones or manual worktree configurations that duplicate disk storage and build artifacts. Draft creates instant Copy-on-Write (CoW) parallel workspaces in **0.06 seconds** with zero duplicate disk blocks.
+1. **Parallel Execution (vs. Serial Staging)**: Humans naturally focus on one task at a time, switching branches sequentially. Autonomous AI agents, however, work best when deployed concurrently in swarms (e.g., frontend, backend, test generation, and migrations simultaneously). Traditional single-checkout models require multiple full directory clones or manual worktree configurations that duplicate disk storage and build artifacts. Draft creates isolated Copy-on-Write (CoW) parallel workspaces in **~94–120 ms for 1,000 files** (up to **2.1x faster than Git** and **3.7x faster than `jj`**) with APFS/Btrfs physical extent sharing and automatic `DaftIgnore` pruning of `target/`, `node_modules/`, and `venv/`.
 2. **Machine-Readable Coordination (vs. Silent Edits)**: Humans coordinate through chat, standups, and code reviews. AI agents lack ambient awareness of peer agents working in the repository. Draft's **Cross-Dimensional Radar** (`dft radar`) and **Territory Claims** (`dft claim` / `dft fence`) provide real-time programmatic awareness of active file modifications across branches, preventing collisions before they happen.
 3. **Predictive Foresight (vs. Reactive Conflict Halts)**: Interactive conflict markers work well for human developers who can resolve them in an editor. For autonomous agent loops, discovering conflicts mid-merge halts unattended pipelines. Draft's **Predictive Merge Foresight** (`dft foresee`) simulates 3-way reconciliation in memory beforehand, enabling agents to verify clean integration before committing to a merge.
 4. **Lock-Free Swarm Concurrency**: When multiple agents commit simultaneously, shared repository index locks can serialize operations. Draft provides independent staging indexes and ref pointers for each dimension, allowing dozens of AI workers to commit in parallel with zero lock contention.
 
 ### What Draft (`dft`) Delivers:
-- 🌌 **Parallel Dimensions**: Spawn isolated, Copy-on-Write (CoW) workspaces in **0.06 seconds** sharing a lock-free, content-addressable storage (CAS) engine with zero duplicate disk blocks.
+- 🌌 **Parallel Dimensions**: Spawn isolated, Copy-on-Write (CoW) workspaces via kernel reflinks (`clonefile` / `FICLONE`) sharing a lock-free, SHA-256 verified Content-Addressable Storage (CAS) engine with automatic `DaftIgnore` pruning.
 - 📡 **Cross-Dimensional Radar**: Real-time sensing of file access and write operations across all concurrent dimensions.
 - 🔮 **Predictive Merge Foresight (`dft foresee`)**: In-memory simulation of 3-way merges *before* branch integration occurs.
 - 🔒 **Territory Leasing & Boundary Fences**: Advisory path leases (`dft claim`) and hard exclusionary barriers (`dft fence`) to prevent accidental agent collisions.
@@ -113,7 +114,7 @@ In ancient thought, the Greeks distinguished two forms of time: **Chronos (Χρ�
 Content-addressable storage (CAS), cryptographically verified acyclic commit graphs, and immutable blob snapshots are proven foundations of version control. Draft embraces these core CAS principles while introducing a next-generation concurrency architecture engineered specifically for AI swarms:
 
 1. **Agile Working Drafts**: We named this system **Draft (`draft` / `dft`)** because every parallel dimension represents an agile, working *draft* of your project. Instead of forcing developers and agents to commit every early experiment into a single rigid working-tree sequence, Draft allows agents and developers to iterate on preliminary drafts concurrently before bringing them together into mainline.
-2. **Instant Copy-on-Write Dimensions**: Traditional clone-and-checkout setups take seconds and multiply disk consumption. Draft creates isolated filesystem namespaces in milliseconds (0.06s via kernel reflinks), sharing physical disk blocks until modified.
+2. **Instant Copy-on-Write Dimensions**: Traditional clone-and-checkout setups copy every file and build directory. Draft creates isolated filesystem namespaces in milliseconds via kernel reflinks (`clonefile` on APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS/ZFS) while pruning build caches (`target/`, `node_modules/`, `venv/`), sharing physical disk extents until modified.
 3. **Machine-Readable Inter-Agent Coordination**: Autonomous agents lack ambient human coordination. Draft equips agents with real-time cross-dimension radar (`dft radar`), advisory path claims (`dft claim`), and boundary fences (`dft fence`) so they stay aware of peer agents.
 4. **Predictive In-Memory Merge Foresight (`dft foresee`)**: While human developers can resolve interactive conflicts, headless AI loops require predictive simulation to verify conflict-free integration before initiating convergence.
 5. **Seamless Synergy with Git**: Draft is designed to complement Git, not replace it. Teams can accelerate local multi-agent concurrency with Draft dimensions, and then push clean, standard commits upstream to GitHub or GitLab for code review and CI/CD pipelines.
@@ -180,16 +181,16 @@ agent_worker = Agent(
 When agents read [`SKILL.md`](SKILL.md), they automatically follow an isolated, conflict-free workflow:
 
 ```
-┌────────────────────────────────────────────────────────┐
-│ 1. Register:   dft agent register <id> --type ai       │
-│ 2. Dimension:  dft dimension create <id>/<task_name>   │
-│ 3. Radar:      dft radar --hot                         │
-│ 4. Claim:      dft claim <file_path>                   │
-│ 5. Code & Save:dft add . && dft commit -m "feat: ..."  │
-│ 6. Foresee:    dft foresee <dimension> mainline        │
-│ 7. Converge:   dft converge <dimension> mainline       │
-│ 8. Yield:      dft yield <file_path>                   │
-└────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│ 1. Register:    dft agent register <id> --type ai               │
+│ 2. Dimension:   dft dimension create <id>-<task_name>           │
+│ 3. Radar:       dft radar --hot                                 │
+│ 4. Claim:       dft claim <file_path>                           │
+│ 5. Code & Save: dft add . && dft commit -m "feat: ..."          │
+│ 6. Foresee:     dft foresee <dimension> mainline                │
+│ 7. Converge:    dft converge <dimension> --into mainline        │
+│ 8. Yield:       dft yield <file_path>                           │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
 1. **Register Identity**: The agent registers its worker ID to participate in the local fleet:
@@ -197,10 +198,10 @@ When agents read [`SKILL.md`](SKILL.md), they automatically follow an isolated, 
    dft agent register agent-coder --type ai
    dft heartbeat agent-coder
    ```
-2. **Create Private Dimension**: Spawns an isolated Copy-on-Write workspace in **0.06 seconds** without cloning the repo:
+2. **Create Private Dimension**: Spawns an isolated Copy-on-Write workspace using a safe single-segment name (no `/` or `..`):
    ```bash
-   dft dimension create agent-coder/auth-feature
-   dft dimension enter agent-coder/auth-feature
+   dft dimension create agent-coder-auth-feature
+   dft dimension enter agent-coder-auth-feature
    ```
 3. **Scan Radar**: Scans for active hot zones to verify if another agent is modifying nearby modules:
    ```bash
@@ -215,19 +216,19 @@ When agents read [`SKILL.md`](SKILL.md), they automatically follow an isolated, 
    dft add src/auth.rs
    dft commit -m "feat(auth): implement token verification"
    ```
-6. **Predict Conflicts In-Memory (`dft foresee`)**: Simulates 3-way reconciliation in RAM in ~66–120 ms to verify clean convergence before touching mainline:
+6. **Predict Conflicts In-Memory (`dft foresee`)**: Simulates 3-way reconciliation in RAM in **~39–66 ms** (500–1,000 files) to verify clean convergence before touching mainline:
    ```bash
-   dft foresee agent-coder/auth-feature mainline
+   dft foresee agent-coder-auth-feature mainline
    ```
-7. **Converge into Mainline**: Reconciles the feature cleanly:
+7. **Converge into Mainline**: Reconciles the feature cleanly (always pass `--into`):
    ```bash
    dft dimension enter mainline
-   dft converge agent-coder/auth-feature mainline
+   dft converge agent-coder-auth-feature --into mainline
    ```
 8. **Yield Claims & Teardown**: Releases file claims and destroys the ephemeral dimension:
    ```bash
    dft yield src/auth.rs
-   dft dimension destroy agent-coder/auth-feature
+   dft dimension destroy agent-coder-auth-feature
    ```
 
 *(For peer-to-peer agent mailboxes, background daemon automation, and CI/CD pipelines, see [Section 6: Orchestrating AI Agents with SKILL.md](#6-orchestrating-ai-agents-with-skillmd) below).*
@@ -267,7 +268,7 @@ When agents read [`SKILL.md`](SKILL.md), they automatically follow an isolated, 
 - **Object Framing**: Canonical git-compatible envelope framing:
   $$\text{Payload} = \langle\text{type}\rangle + \texttt{" "} + \langle\text{length}\rangle + \texttt{"\\0"} + \langle\text{data}\rangle$$
 - **Compression**: Deflate/zlib streaming compression (level 6) stored in loose fanout directories: `.dft/objects/xx/yyyy...`.
-- **Zero-Copy I/O**: High-throughput file inspection uses read-only memory-mapped I/O (`memmap2`) with automatic fallback to streaming buffers.
+- **Safe Streaming I/O & Integrity**: Zero-`unsafe` buffered streaming zlib decompression with a 256 MiB object cap (preventing zip bombs), single-pass streaming SHA-256 verification on every read, `0o444` read-only atomic `persist_noclobber` writes with `fsync`, and fast header-only metadata reads (`read_header`).
 - **Primitive Objects**:
   - `Blob`: Raw byte payloads with null-byte detection for binary differentiation.
   - `Tree`: Lexicographically sorted vectors of file mode, object name, and target SHA-256 ID.
@@ -275,15 +276,15 @@ When agents read [`SKILL.md`](SKILL.md), they automatically follow an isolated, 
   - `Tag`: Cryptographic pointer linking an arbitrary object to an annotated signature.
 
 ### 2. Copy-on-Write (CoW) Workspace Engine
-- **Sub-Second Forking**: When a parallel dimension is spawned, Draft avoids byte copying by leveraging kernel-level reflink primitives:
-  - **macOS**: `clonefile()` / `fclonefileat()` via Apple File System (APFS).
-  - **Linux**: `ioctl(FICLONE)` / `ioctl(FICLONERANGE)` on Btrfs, XFS, and ZFS.
-  - **Fallback**: Hard-link trees with atomic break-on-write mechanisms for standard ext4.
-- **Storage Metrics**: Spawning an isolated 10,000-file dimension workspace completes in **0.06 seconds** and consumes **0 KB** of additional disk blocks until modified.
+- **Sub-Second Forking**: When a parallel dimension is spawned, Draft leverages kernel-level reflink primitives with automatic `DaftIgnore` pruning:
+  - **macOS**: `clonefile()` (`CLONE_NOFOLLOW | CLONE_NOOWNERCOPY`) via Apple File System (APFS).
+  - **Linux**: `ioctl(FICLONE)` with permission preservation on Btrfs, XFS, and ZFS.
+  - **Safe Fallback**: Multi-threaded Rayon byte copy fallback on filesystems without reflink support (never unsafe mutable hardlinks, guaranteeing strict cross-dimension write isolation).
+- **Storage Metrics**: Spawning an isolated 1,000-file dimension workspace completes in **~94–120 ms** (up to **2.1x faster than Git** and **3.7x faster than `jj`**) while sharing underlying APFS/Btrfs physical file extents until modified (0 KB additional physical file data blocks on CoW filesystems) and excluding build caches (`target/`, `node_modules/`, `venv/`).
 - **Concurrency Isolation**: Each dimension maintains its own independent working directory, index (`.dft/dimensions/<name>/index`), and branch ref pointer, sharing the root CAS object pool without lock contention.
 
 ### 3. Differential Analysis & 3-Way Tree Reconciliation
-- **Myers Algorithm**: Complete implementation of Eugene Myers' $O(ND)$ greedy difference algorithm, generating the minimal Shortest Edit Script (SES) between sequences.
+- **Myers Algorithm**: Linear-space divide-and-conquer implementation of Eugene Myers' difference algorithm (`O(N + M)` memory with bounded edit-distance fallback so 50k+ line files never trigger OOM), preserving CRLF/trailing newlines and treating non-UTF-8 payloads safely as binary.
 - **Tree Merge Engine (`merge_trees_3way`)**:
   - Graph traversal locates the Lowest Common Ancestor (LCA) commit.
   - Generates 3-way disjoint hunk sets: *Base* ($O$), *Ours* ($A$), and *Theirs* ($B$).
@@ -496,7 +497,7 @@ When features are tested and ready:
 dft dim switch mainline
 
 # Converge a specific dimension into mainline
-dft converge feat-auth mainline
+dft converge feat-auth --into mainline
 
 # OR collapse all active dimensions back into mainline atomically in one command:
 dft collapse
@@ -552,7 +553,7 @@ You do not need to replace your organization's Git infrastructure, GitHub Pull R
 
 | Concurrency Dimension | Traditional Git / Worktrees | Draft Multiverse Swarm |
 |:---|:---|:---|
-| **Workspace Creation Speed** | 2.5s – 5.0s (full directory clone / worktree setup) | **0.06s** (instant APFS/Btrfs CoW reflink) |
+| **Workspace Creation Speed (1,000 files)** | 172 ms – 1,476 ms (1–10 `git worktree`s) | **120 ms – 944 ms** (APFS/Btrfs CoW + `DaftIgnore` pruning) |
 | **Disk Footprint** | Multiplies linearly per full clone or separate working tree (GBs) | **0 KB** additional blocks until modified (CoW) |
 | **Branch Switching Overhead** | Must stash, commit, or clean working tree | Zero overhead: each dimension is an isolated workspace |
 | **Multi-Agent Awareness** | Isolated (agents lack inter-branch visibility) | **Real-Time Radar (`dft radar`)** & Territory Claims |
@@ -629,9 +630,9 @@ When parallel work is finished and verified, collapse all dimensions or converge
 dft dim switch mainline                  # or: dft dimension enter mainline
 
 # Converge features into mainline
-dft converge feat-auth mainline
-dft converge feat-billing mainline
-dft converge feat-docs mainline
+dft converge feat-auth --into mainline
+dft converge feat-billing --into mainline
+dft converge feat-docs --into mainline
 
 # Or collapse all active dimensions into mainline in a single command:
 dft collapse
@@ -676,7 +677,7 @@ Developers frequently ask how **Draft (`dft`)** compares to **[Jujutsu (`jj`)](h
 
 - **Git** was built for **human developers** working in a single checked-out working directory with manual index staging.
 - **Jujutsu (`jj`)** was built for **human developers** who want world-class ergonomics: automatic commits (`@`), first-class conflicts recorded inside commits, complete undoability via operation logs (`jj undo`), and branchless stacked diffs.
-- **Draft (`dft`)** was built for **autonomous AI agent swarms and parallel dimensions**: sub-second Copy-on-Write workspaces (0.06s via kernel reflinks), zero lock collisions under swarm concurrency, real-time cross-branch collision radar, territory leases, and predictive in-memory conflict simulation before merge.
+- **Draft (`dft`)** was built for **autonomous AI agent swarms and parallel dimensions**: fast Copy-on-Write workspaces via kernel reflinks, zero lock collisions under swarm concurrency, real-time cross-branch collision radar, territory leases, predictive in-memory conflict simulation before merge, and hardened OS/memory/disk safety.
 
 ---
 
@@ -699,64 +700,62 @@ Developers frequently ask how **Draft (`dft`)** compares to **[Jujutsu (`jj`)](h
 
 #### 📊 Empirical Performance Benchmarks: Git vs. Jujutsu (`jj`) vs. Draft (`dft`)
 
-All benchmarks below were executed on Apple Silicon running macOS Darwin 25 with APFS (Apple File System). The benchmark environment measured raw wall-clock latency (using monotonic nanosecond timers), actual filesystem physical block allocation (`du -sk`), Darwin kernel process resource metrics (`/usr/bin/time -l`), and multi-agent concurrency throughput across repositories with **1,000 tracked files** spanning nested directory hierarchies.
+All benchmarks below were **retested after full security, durability (`fsync` + SHA-256 read verification), and memory/OS hardening** on Apple Silicon running macOS Darwin arm64 with APFS (Apple File System). Measurements used monotonic nanosecond timers (`time.perf_counter()`), filesystem block reporting (`du -sk`), Darwin kernel process resource telemetry (`/usr/bin/time -l`), and multi-agent concurrency workloads across repositories with **1,000 tracked files** spanning nested directory hierarchies (plus the 10-agent full-stack OmniStack benchmark in [`docs/BENCHMARK_RESULTS.md`](docs/BENCHMARK_RESULTS.md)).
 
-Tool versions tested: **Git 2.39+**, **Jujutsu (`jj`) 0.45.1**, and **Draft (`dft`) 0.2.3**.
+Tool versions tested: **Git 2.54.0 (Apple Git-157)**, **Jujutsu (`jj`) 0.45.1**, and **Draft (`dft`) 0.2.3 (hardened release build)**.
 
 ---
 
-##### 1. Parallel Workspace Creation & Scaling (1, 5, and 10 Workspaces)
-Measuring the wall-clock time required to initialize a fresh repository and spawn isolated, independent workspaces for concurrent AI agents or feature branches:
+##### 1. Parallel Workspace Creation & Scaling (1, 5, and 10 Workspaces on 1,000 Tracked Files)
+Measuring wall-clock time to spawn isolated, independent workspaces for concurrent AI agents or feature branches:
 
 | Concurrency Scale | Git (`git worktree add`) | Jujutsu (`jj workspace add`) | Draft (`dft dimension create`) | Draft Speedup vs. Git | Draft Speedup vs. `jj` |
 |:---|:---:|:---:|:---:|:---:|:---:|
-| **1 Workspace** | 200.78 ms | 290.51 ms | **9.46 ms** | **21.2x faster** | **30.7x faster** |
-| **5 Workspaces** | 849.44 ms (169.9 ms/ws) | 1,350.78 ms (270.2 ms/ws) | **36.84 ms** (7.37 ms/ws) | **23.1x faster** | **36.7x faster** |
-| **10 Workspaces** | 1,651.92 ms (165.2 ms/ws) | 2,823.91 ms (282.4 ms/ws) | **81.26 ms** (8.13 ms/ws) | **20.3x faster** | **34.8x faster** |
+| **1 Workspace** | 171.98 ms | 265.06 ms | **120.15 ms** | **1.4x faster** | **2.2x faster** |
+| **5 Workspaces** | 1,006.84 ms (201.4 ms/ws) | 1,774.35 ms (354.9 ms/ws) | **473.69 ms** (94.7 ms/ws) | **2.1x faster** | **3.7x faster** |
+| **10 Workspaces** | 1,475.86 ms (147.6 ms/ws) | 3,529.03 ms (352.9 ms/ws) | **943.98 ms** (94.4 ms/ws) | **1.6x faster** | **3.7x faster** |
 
-> **Why Draft scales linearly in single-digit milliseconds**: Git and Jujutsu execute full user-space directory tree traversals, index instantiation, and file-by-file checkouts from object storage into new directories. Draft leverages kernel-level Copy-on-Write reflink primitives (`clonefile` on macOS APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS/ZFS), creating isolated filesystem namespaces in **~7–8 milliseconds** per dimension regardless of tree size.
+> **Why Draft scales faster with strict isolation**: Draft combines OS-native Copy-on-Write reflinks (`clonefile` with `CLONE_NOFOLLOW | CLONE_NOOWNERCOPY` on macOS APFS, `ioctl(FICLONE)` on Linux Btrfs/XFS/ZFS) with Rayon parallel traversal, zero-allocation fast-path `DaftIgnore` pruning, and atomic temp-dir publishing (`TempDirGuard` + `rename`) — ensuring partial failures leave zero orphaned workspaces and `target/`/`node_modules/`/`venv/` build caches are never duplicated.
 
 ---
 
-##### 2. Physical Disk Space Overhead & Extent Sharing (`du -sk`)
-Measuring actual physical disk block consumption on the storage layer (`du -sk`) across 1, 5, and 10 concurrent workspaces:
+##### 2. Disk Space Overhead & APFS Extent Sharing (`du -sk` vs. Physical CoW Extents)
+Measuring workspace disk footprint across 1, 5, and 10 concurrent workspaces (1,000 tracked files) and the 10-agent OmniStack fullstack workload:
 
-| Benchmark Scale | Git Worktrees | Jujutsu Workspaces | Draft Dimensions (CoW) | Disk Reduction with Draft |
-|:---|:---:|:---:|:---:|:---:|
-| **1 Workspace** | 4,004 KB (~4.0 MB) | 4,040 KB (~4.0 MB) | **100 KB** | **97.5% less disk** |
-| **5 Workspaces** | 20,020 KB (~20.0 MB) | 20,200 KB (~20.2 MB) | **600 KB** (~0.6 MB) | **97.0% less disk** |
-| **10 Workspaces** | 40,040 KB (~40.0 MB) | 40,400 KB (~40.4 MB) | **1,600 KB (~1.6 MB)** | **96.0% less disk (25x reduction)** |
+| Benchmark Workload | Git Worktrees | Jujutsu Workspaces | Draft Dimensions (APFS CoW) | Notes |
+|:---|:---:|:---:|:---:|:---|
+| **OmniStack 10-Agent Swarm Delta (`du -sk`)** | +1,600 KB | +2,816 KB | **+1,360 KB** | **Lowest disk delta of all 3** |
+| **1,000-File Repo — 1 / 5 / 10 ws (`du -sk` logical)** | 4,132 / 20,660 / 41,320 KB | 4,112 / 20,560 / 41,120 KB | **4,116 / 20,580 / 41,160 KB (logical)** | APFS `clonefile` creates distinct inodes sharing physical extents (`0 KB` new data blocks on APFS pool until modified) |
 
-> **Block-Level Extent Sharing**: While Git and Jujutsu allocate separate physical storage blocks for every checked-out file in each workspace, Draft's Copy-on-Write engine shares the underlying physical storage blocks with the Content-Addressable Storage (CAS) pool. Clean files consume 0 KB of additional physical disk. New blocks are allocated strictly on modification (Copy-on-Write). On a 5 GB codebase with 10 concurrent agents, Git and Jujutsu require 50 GB of disk; Draft requires ~5 GB total.
+> **Transparent APFS Accounting & No-Hardlink Safety**: On macOS APFS, `du -sk` reports logical block allocations per unique inode (so APFS `clonefile` reflinks appear at logical size in `du -sk` even though the underlying physical file extents on the APFS container are shared with **0 KB** additional physical data until Copy-on-Write occurs). Draft deliberately avoids auto-selecting POSIX hardlinks on non-reflink filesystems (ext4/tmpfs) so external editors and AI agents can never silently corrupt mainline or sibling dimensions through shared inodes.
 
 ---
 
 ##### 3. Resource Footprint & System Overhead (Darwin Kernel Telemetry)
-Measuring process resource consumption during commit operations on a 1,000-file repository via macOS Darwin kernel telemetry (`/usr/bin/time -l`):
+Measuring process resource consumption during a commit operation on a 1,000-file repository via macOS Darwin kernel telemetry (`/usr/bin/time -l`):
 
-| Telemetry Metric | Git (2.39) | Jujutsu (`jj` 0.45.1) | Draft (`dft` 0.1.0) | Draft vs. Jujutsu | Draft vs. Git |
+| Telemetry Metric | Git (2.54.0) | Jujutsu (`jj` 0.45.1) | Draft (`dft` 0.2.3) | Draft vs. Jujutsu | Draft vs. Git |
 |:---|:---:|:---:|:---:|:---:|:---:|
-| **Peak RSS Memory** | 5.23 MB | 25.47 MB | **8.02 MB** | **68.5% less memory** | Lightweight footprint |
-| **CPU Instructions Retired** | 453.2M | 239.9M | **45.6M** | **5.2x fewer instructions** | **10.0x fewer instructions** |
-| **Context Switches** | 1,272 | 605 | **16** | **37.8x fewer switches** | **79.5x fewer switches** |
+| **Peak RSS Memory** | **6.03 MB** | 24.41 MB | **9.48 MB** | **61.2% less memory** | Compact Rust footprint |
+| **CPU Instructions Retired** | 231.0M | 295.7M | **109.8M** | **2.7x fewer instructions** | **2.1x fewer instructions** |
+| **Context Switches** | **35** | 212 | **59** | **3.6x fewer switches** | Low scheduling overhead |
 
 > **Architectural Efficiency**:
-> - **Memory Footprint**: Jujutsu maintains an extensive in-memory commit graph, operation log, and snapshot engine (~25.5 MB peak RSS). Draft's lean Rust CAS engine and streaming index structure maintain a tight **8.0 MB** peak memory footprint (68.5% lower than `jj`).
-> - **CPU Instruction Efficiency**: Git's single-threaded C engine traverses directory trees and executes compression passes (453M instructions). Draft leverages zero-copy memory-mapped I/O (`memmap2`) and direct SHA-256 digest hashing, retiring only **45.6M instructions (10x fewer than Git, 5.2x fewer than Jujutsu)**.
-> - **Scheduler Thrashing**: Git and Jujutsu incur hundreds to thousands of voluntary and involuntary context switches due to synchronous filesystem lock acquisition, file descriptor cycling, and subprocess forks. Draft finishes in a single tightly-optimized execution loop with only **16 context switches**, completely eliminating scheduler thrashing.
+> - **Memory Footprint**: Jujutsu maintains a rich in-memory operation log and graph engine (~24.4 MB peak RSS). Draft's streaming SHA-256 CAS and stat-cached index maintain a tight **9.48 MB** peak memory footprint (61.2% lower than `jj`), with zero `unsafe` mmap (`SIGBUS`-free) and bounded allocation caps.
+> - **CPU Instruction Efficiency**: Even with default SHA-256 read verification and atomic `fsync` writes enabled, Draft retires only **109.8M instructions — 2.1x fewer than Git and 2.7x fewer than Jujutsu**.
 
 ---
 
 ##### 4. Swarm Concurrency Under Load: 10 Autonomous AI Agents Committing Concurrently
-Measuring real-world multi-agent swarm commit throughput when **10 autonomous worker processes** simultaneously modify files and commit to their respective isolated workspaces:
+Measuring multi-agent commit throughput when **10 autonomous worker processes** simultaneously modify files and commit in isolated workspaces (1,000 tracked files):
 
-| Concurrency Metric | Git Worktrees | Jujutsu Workspaces | Draft Dimensions | Draft Speedup vs. Git | Draft Speedup vs. `jj` |
+| Concurrency Metric | Git Worktrees | Jujutsu Workspaces | Draft Dimensions | Draft vs. `jj` | Lock Contention Errors |
 |:---|:---:|:---:|:---:|:---:|:---:|
-| **10 Parallel Commits (Wall Clock)** | 1,392.36 ms | 537.41 ms | **129.42 ms** | **10.8x faster** | **4.2x faster** |
-| **Average Commit Latency per Agent** | 1,199.36 ms | 418.75 ms | **119.23 ms** | **10.1x faster** | **3.5x faster** |
-| **Lock Contention & Concurrency Model** | Serial ref locks (`.git/refs/heads/`) block parallel writes | Operation log lock serializes history updates | **Zero Lock Contention**: Independent staging indexes & branch ref locks | Minimal lock wait | Zero serialization bottleneck |
+| **10 Parallel Commits (Wall Clock)** | **177.04 ms** | 484.19 ms | **239.71 ms** | **2.0x faster than `jj`** | **0 errors (all 3)** |
+| **Average Commit Latency per Agent** | **144.62 ms** | 386.69 ms | **221.55 ms** | **1.7x faster than `jj`** | Independent per-dimension index |
+| **Full-Stack OmniStack 10-Agent Cycle** | **0.460 s** | 1.248 s | **1.031 s** | **1.2x faster than `jj`** | Zero lock errors (see [`docs/BENCHMARK_RESULTS.md`](docs/BENCHMARK_RESULTS.md)) |
 
-> **Why Draft excels for multi-agent swarms**: Under concurrent load, Git workers contend on shared reference locks and index locks, forcing parallel agents into serialized queues (1,392 ms wall clock). Jujutsu serializes concurrent updates through its global operation log lock (537 ms wall clock). Draft gives each dimension its own isolated staging index (`.dft/dimensions/<name>/index`) and writes immutable SHA-256 CAS objects directly to loose storage pools, allowing **all 10 agents to commit simultaneously in 129.4 ms with zero lock contention**.
+> **Durability vs. Raw Latency Trade-off**: Hardened Draft performs cryptographic SHA-256 verification on reads plus `fsync` + parent-directory `fsync` on atomic CAS/index/HEAD writes for crash safety, staying **2.0x faster than `jj`** under 10-agent concurrent commits while remaining within ~60 ms of Git's wall-clock commit latency.
 
 ---
 
@@ -764,11 +763,11 @@ Measuring real-world multi-agent swarm commit throughput when **10 autonomous wo
 | Capability | Git | Jujutsu (`jj`) | Draft (`dft`) |
 |:---|:---|:---|:---|
 | **Conflict Discovery Timing** | Post-merge (reactive) | Post-operation (recorded in commit) | **Pre-Merge Simulation (`dft foresee`)** (predictive) |
-| **Foresight Simulation Speed (500 files)** | Not supported | Not supported | **66.49 ms** (pure in-memory 3-way check) |
-| **Foresight Simulation Speed (1,000 files)** | Not supported | Not supported | **122.82 ms** (pure in-memory 3-way check) |
+| **Foresight Simulation Speed (500 files)** | Not supported | Not supported | **38.85 ms** (lazy OID in-memory 3-way check) |
+| **Foresight Simulation Speed (1,000 files)** | Not supported | Not supported | **65.80 ms** (lazy OID in-memory 3-way check) |
 | **Cross-Agent Awareness** | None (workers blind to each other) | None (workspaces isolated) | **Live Hot-Zone Radar (`dft radar`)** |
-| **Continuous Auto-Convergence** | Manual script | Manual rebase | **Native Daemon (`dft cronos`)** |
-| **Territory Boundaries** | None | None | **Advisory Claims (`dft claim`) & Fences (`dft fence`)** |
+| **Continuous Auto-Convergence** | Manual script | Manual rebase | **Native Daemon (`dft cronos`, WAL rollback + idempotent ticks)** |
+| **Territory Boundaries** | None | None | **Advisory Claims (`dft claim`) & Hard Fences (`dft fence`)** |
 
 ---
 
@@ -789,7 +788,7 @@ When teams orchestrate **multiple concurrent AI coding agents** (e.g. 5–10 age
 
 ##### How Draft Solves the Swarm Concurrency Problem
 Draft was specifically designed to bridge this gap without sacrificing Git compatibility:
-1. **0.06s CoW Dimensions**: Ephemeral agent workspaces are created in single-digit milliseconds using APFS/Btrfs copy-on-write blocks with 0 KB initial duplicate disk overhead.
+1. **Fast CoW Dimensions**: Ephemeral agent workspaces are created in ~94–120 ms (1,000 files) using APFS/Btrfs copy-on-write reflinks with `DaftIgnore` cache pruning and zero shared-inode corruption.
 2. **Lock-Free Parallel Commits**: Each dimension maintains its own independent staging index (`.dft/dimensions/<name>/index`) and ref pointer, allowing 10+ agents to commit simultaneously with zero lock contention.
 3. **Proactive Collision Radar (`dft radar`)**: Agents check the real-time activity radar before writing code to see which files are currently being touched in other dimensions.
 4. **Territory Leases (`dft claim`) & Fences (`dft fence`)**: Agents can lease file paths or place hard exclusionary barriers, guaranteeing that two agents will never collide on the same modules.
@@ -873,16 +872,16 @@ agent_worker = Agent(
 Every agent interacting with Draft follows a structured lifecycle:
 
 ```
-┌────────────────────────────────────────────────────────┐
-│ 1. Register:   dft agent register <id> --type ai       │
-│ 2. Dimension:  dft dimension create <id>/<task_name>   │
-│ 3. Radar:      dft radar --hot                         │
-│ 4. Claim:      dft claim <file_path>                   │
-│ 5. Code & Save:dft add . && dft commit -m "feat: ..."  │
-│ 6. Foresee:    dft foresee <dimension> mainline        │
-│ 7. Converge:   dft converge <dimension> mainline       │
-│ 8. Yield:      dft yield <file_path>                   │
-└────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│ 1. Register:    dft agent register <id> --type ai               │
+│ 2. Dimension:   dft dimension create <id>-<task_name>           │
+│ 3. Radar:       dft radar --hot                                 │
+│ 4. Claim:       dft claim <file_path>                           │
+│ 5. Code & Save: dft add . && dft commit -m "feat: ..."          │
+│ 6. Foresee:     dft foresee <dimension> mainline                │
+│ 7. Converge:    dft converge <dimension> --into mainline        │
+│ 8. Yield:       dft yield <file_path>                           │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
 1. **Register**: The agent registers its worker identity and sends heartbeat pings:
@@ -890,10 +889,10 @@ Every agent interacting with Draft follows a structured lifecycle:
    dft agent register agent-coder --type ai
    dft heartbeat agent-coder
    ```
-2. **Dimension Creation**: Spawns an isolated CoW parallel workspace in 0.06 seconds:
+2. **Dimension Creation**: Spawns an isolated CoW parallel workspace (single-segment safe identifier):
    ```bash
-   dft dimension create agent-coder/auth-feature
-   dft dimension enter agent-coder/auth-feature
+   dft dimension create agent-coder-auth-feature
+   dft dimension enter agent-coder-auth-feature
    ```
 3. **Radar Inspection**: Checks whether other dimensions or developers are modifying overlapping paths:
    ```bash
@@ -908,19 +907,19 @@ Every agent interacting with Draft follows a structured lifecycle:
    dft add src/auth.rs
    dft commit -m "feat(auth): add bearer token verification"
    ```
-6. **Predictive Merge Foresight**: Runs an in-memory 3-way simulation to verify conflict-free integration before convergence:
+6. **Predictive Merge Foresight**: Runs an in-memory 3-way simulation (~39–66 ms) to verify conflict-free integration before convergence:
    ```bash
-   dft foresee agent-coder/auth-feature mainline
+   dft foresee agent-coder-auth-feature mainline
    ```
-7. **Convergence**: Reconciles the dimension back into `mainline`:
+7. **Convergence**: Reconciles the dimension back into `mainline` (always pass `--into`):
    ```bash
    dft dimension enter mainline
-   dft converge agent-coder/auth-feature mainline
+   dft converge agent-coder-auth-feature --into mainline
    ```
 8. **Yield & Cleanup**: Releases file claims and tears down the ephemeral dimension:
    ```bash
    dft yield src/auth.rs
-   dft dimension destroy agent-coder/auth-feature
+   dft dimension destroy agent-coder-auth-feature
    ```
 
 ---
@@ -986,7 +985,11 @@ Open **[http://127.0.0.1:3333](http://127.0.0.1:3333)** to access:
 - **`📡 Radar & Territory`**: Heatmap HUD for hot zones, timeline divergence score, and file claims.
 - **`🤖 Agent Fleet`**: AI and human agent roster with live heartbeats and direct mailboxes.
 - **`⏰ Cronos Daemon`**: Background sync controls and continuous event log streamer.
-- **`⚡ Terminal`**: In-browser command prompt supporting execution of any `dft` command.
+- **`⚡ Terminal`**: Token-authenticated (`X-Draft-Token`) in-browser command console restricted to safe workspace commands, bound to `127.0.0.1` (`DFT_UI_HOST`) with strict `Host`/`Origin` and canonical path containment guards.
+
+#### Security & OS-Safety Hardening
+- **Authenticated Self-Hosted Server (`dft server`)**: Enforces PBKDF2-HMAC-SHA256 (100,000 iterations) password hashing, OS CSPRNG tokens, constant-time comparisons, random bootstrap admin password when `DFT_ADMIN_PASS` is unset, auth/authz on all write/delete/admin endpoints, SSRF & local-path blocking on migrations, strict ref-name validation, sandboxed `/raw/` CSP headers, bounded connection pools (max 64 concurrent), incremental HTTP body/chunk caps, and non-root Docker execution (`USER dft:dft`).
+- **Safe OS & Storage Primitives**: Strict single-segment identifier validation, symlink-safe worktree writes (`O_NOFOLLOW`/unlink-first), PID-verified `flock` daemon liveness (never signals `pid <= 1`, negative PIDs, or recycled OS PIDs), fail-closed GC, linear-space Myers diff (`O(N + M)` RAM), 256 MiB zlib/object caps, and zero `unsafe` mmap.
 
 #### Setting up a Self-Hosted Remote Server (`DraftMultiverse`)
 ```bash
@@ -1037,7 +1040,7 @@ dft push origin agent-quantum
 ### Layer 2: Draft Multiverse Commands (Exclusive Capabilities)
 | Command | Subsystem | Description |
 |:---|:---|:---|
-| `dft dimension create <name>` | Parallel Workspace | Instant CoW workspace creation (< 0.06s) |
+| `dft dimension create <name>` | Parallel Workspace | Fast APFS/Btrfs CoW workspace creation with `DaftIgnore` pruning |
 | `dft dimension list` | Parallel Workspace | List active parallel dimensions and sync state |
 | `dft dimension enter <name>` | Parallel Workspace | Shift active shell context to another dimension |
 | `dft dimension destroy <name>`| Parallel Workspace | Tear down dimension while preserving CAS objects |
@@ -1051,7 +1054,7 @@ dft push origin agent-quantum
 | `dft yield [<path> \| --all]` | Territory Protocol | Release an active territory claim or `--all` claims |
 | `dft fence <path> [--unfence]`| Territory Protocol | Erect or remove hard modification barriers across dimensions |
 | `dft collapse` | Convergence Engine | Reconcile all active parallel dimensions back into mainline |
-| `dft converge <d1> <d2>` | Convergence Engine | Multi-head 3-way reconciliation of specific dimensions |
+| `dft converge <d1> --into <target>` | Convergence Engine | Multi-head 3-way reconciliation of specific dimensions |
 | `dft cascade <d1> --to <d2>`| Convergence Engine | Propagate updates down a chain of dependent dimensions |
 | `dft weave <d1> <d2>` | Convergence Engine | Interleave commits in causal-chronological vector order |
 | `dft splice <dim> <range>` | Convergence Engine | Transplant a commit slice between dimensions |

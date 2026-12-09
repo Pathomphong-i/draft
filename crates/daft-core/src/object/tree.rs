@@ -105,9 +105,21 @@ impl TreeEntry {
                 name
             )));
         }
+        if crate::path_safety::is_reserved_vcs_component(name) {
+            return Err(ObjectError::InvalidEntryName(format!(
+                "reserved VCS directory name '{}'",
+                name
+            )));
+        }
         if name.contains('/') {
             return Err(ObjectError::InvalidEntryName(format!(
                 "filename contains slash: '{}'",
+                name
+            )));
+        }
+        if name.contains('\\') {
+            return Err(ObjectError::InvalidEntryName(format!(
+                "filename contains backslash: '{}'",
                 name
             )));
         }

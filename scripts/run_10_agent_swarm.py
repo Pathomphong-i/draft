@@ -12,14 +12,18 @@ Executes 10 autonomous AI agents concurrently following the Draft VCS Skill Prot
 8. Converge into Mainline & Yield Territory
 """
 
+import argparse
 import os
+import shutil
 import sys
 import time
 import subprocess
 import concurrent.futures
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent / "projects" / "omnistack_fullstack"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_REPO_ROOT = (PROJECT_ROOT / "projects" / "omnistack_fullstack").resolve()
+REPO_ROOT = EXPECTED_REPO_ROOT
 
 AGENT_SPECS = [
     {
@@ -32,8 +36,45 @@ AGENT_SPECS = [
 Auth Service & ViewSet (DRF Architecture)
 """
 import hashlib
+import hmac
+import secrets
 import time
 from models import get_db, Serializer, Field
+
+PBKDF2_ITERATIONS = 200_000
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        bytes.fromhex(salt),
+        PBKDF2_ITERATIONS,
+    )
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        algo, iter_str, salt, expected_hex = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_str)
+        dk = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            bytes.fromhex(salt),
+            iterations,
+        )
+        return hmac.compare_digest(dk.hex(), expected_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def issue_session_token() -> str:
+    return secrets.token_hex(32)
+
 
 class UserSerializer(Serializer):
     fields = {
@@ -51,7 +92,7 @@ class AuthViewSet:
             if not serializer.is_valid():
                 return {"errors": serializer.errors}, 400
             data = serializer.validated_data
-            pwd_hash = hashlib.sha256(data["password"].encode()).hexdigest()
+            pwd_hash = hash_password(data["password"])
             with get_db() as conn:
                 try:
                     cur = conn.cursor()
@@ -61,23 +102,23 @@ class AuthViewSet:
                     )
                     user_id = cur.lastrowid
                     conn.commit()
-                except Exception as e:
-                    return {"detail": f"Registration error: {e}"}, 409
-            token = f"jwt_{user_id}_{int(time.time())}"
+                except Exception:
+                    return {"detail": "Username or email already registered"}, 409
+            token = issue_session_token()
             return {"token": token, "user": {"id": user_id, "username": data["username"], "role": data["role"]}}, 201
 
         elif action == "login":
             username = body.get("username")
             password = body.get("password", "")
-            pwd_hash = hashlib.sha256(password.encode()).hexdigest()
             with get_db() as conn:
                 cur = conn.cursor()
-                cur.execute("SELECT id, username, role FROM users WHERE username = ? AND password_hash = ?", (username, pwd_hash))
+                cur.execute("SELECT id, username, role, password_hash FROM users WHERE username = ?", (username,))
                 user = cur.fetchone()
-                if not user:
+                if not user or not verify_password(password, user["password_hash"]):
                     return {"detail": "Invalid username or credentials"}, 401
-                token = f"jwt_{user['id']}_{int(time.time())}"
-                return {"token": token, "user": dict(user)}, 200
+                token = issue_session_token()
+                public_user = {"id": user["id"], "username": user["username"], "role": user["role"]}
+                return {"token": token, "user": public_user}, 200
 
         return {"detail": "Unknown auth action"}, 404
 
@@ -155,13 +196,22 @@ class CatalogViewSet:
             return {"id": cur.lastrowid, **d}, 201
 ''',
             "frontend/src/catalog.js": '''// Catalog UI View
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export function renderCatalog(items) {
   return items.map(it => `
     <div class="catalog-card">
-      <div class="sku">${it.sku}</div>
-      <h4>${it.name}</h4>
-      <div class="price">$${it.price.toFixed(2)}</div>
-      <span class="badge">${it.category}</span>
+      <div class="sku">${escapeHtml(it.sku)}</div>
+      <h4>${escapeHtml(it.name)}</h4>
+      <div class="price">$${Number(it.price).toFixed(2)}</div>
+      <span class="badge">${escapeHtml(it.category)}</span>
     </div>
   `).join("");
 }
@@ -223,12 +273,25 @@ class OrderViewSet:
             return {"id": order_id, "order_number": order_num, "total": total, "status": "processing"}, 201
 ''',
             "frontend/src/orders.js": '''// Orders UI Component
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeClassToken(value) {
+  return String(value ?? "").replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
 export function renderOrdersTable(orders) {
   return orders.map(o => `
     <tr>
-      <td>${o.order_number}</td>
-      <td>$${o.total_amount.toFixed(2)}</td>
-      <td><span class="status-pill ${o.status}">${o.status}</span></td>
+      <td>${escapeHtml(o.order_number)}</td>
+      <td>$${Number(o.total_amount).toFixed(2)}</td>
+      <td><span class="status-pill ${sanitizeClassToken(o.status)}">${escapeHtml(o.status)}</span></td>
     </tr>
   `).join("");
 }
@@ -273,8 +336,17 @@ class BillingViewSet:
         return {"detail": "Action not supported"}, 400
 ''',
             "frontend/src/billing.js": '''// Billing Ledger UI
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export function renderInvoices(invs) {
-  return invs.map(i => `<div class="invoice-item">${i.invoice_id}: $${i.amount} [${i.status}]</div>`).join("");
+  return invs.map(i => `<div class="invoice-item">${escapeHtml(i.invoice_id)}: $${Number(i.amount).toFixed(2)} [${escapeHtml(i.status)}]</div>`).join("");
 }
 '''
         }
@@ -406,16 +478,29 @@ class NotificationViewSet:
         "commit_msg": "feat(theme): implement UI component primitives and status badges",
         "files": {
             "frontend/src/components.js": '''// Reusable UI Component Primitives
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeClassToken(value) {
+  return String(value ?? "").replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
 export function createBadge(text, type = "cyan") {
-  return `<span class="badge badge-${type}">${text}</span>`;
+  return `<span class="badge badge-${sanitizeClassToken(type)}">${escapeHtml(text)}</span>`;
 }
 
 export function createMetricCard(label, val, trend = "") {
   return `
     <div class="stat-card">
-      <div class="stat-label">${label}</div>
-      <div class="stat-value">${val}</div>
-      ${trend ? `<div class="stat-trend">${trend}</div>` : ""}
+      <div class="stat-label">${escapeHtml(label)}</div>
+      <div class="stat-value">${escapeHtml(val)}</div>
+      ${trend ? `<div class="stat-trend">${escapeHtml(trend)}</div>` : ""}
     </div>
   `;
 }
@@ -429,6 +514,15 @@ export function createMetricCard(label, val, trend = "") {
         "commit_msg": "feat(dash): implement real-time 10-agent Draft swarm monitor",
         "files": {
             "frontend/src/dashboard.js": '''// Real-time Swarm Dashboard Monitor
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export const SwarmMonitor = {
   agents: [
     { id: "agent-01-auth", module: "Auth & JWT", dimension: "agent-01-auth-jwt", status: "converged" },
@@ -448,11 +542,11 @@ export const SwarmMonitor = {
     el.innerHTML = this.agents.map(a => `
       <div class="agent-card">
         <div class="agent-header">
-          <span class="agent-name">${a.id}</span>
-          <span class="agent-status">${a.status}</span>
+          <span class="agent-name">${escapeHtml(a.id)}</span>
+          <span class="agent-status">${escapeHtml(a.status)}</span>
         </div>
-        <div class="agent-dim">dim: ${a.dimension}</div>
-        <div class="agent-file">${a.module}</div>
+        <div class="agent-dim">dim: ${escapeHtml(a.dimension)}</div>
+        <div class="agent-file">${escapeHtml(a.module)}</div>
       </div>
     `).join("");
   }
@@ -536,6 +630,13 @@ class TestOmniStackConvergedMainline(unittest.TestCase):
         }, {})
         self.assertEqual(lcode, 200)
         self.assertIn("token", login_resp)
+        self.assertNotIn("password_hash", login_resp.get("user", {}))
+
+        bad_resp, bcode = auth.handle_post(["login"], {}, {
+            "username": "alice_test",
+            "password": "wrong_password"
+        }, {})
+        self.assertEqual(bcode, 401)
 
     def test_02_catalog_items(self):
         cat = CatalogViewSet()
@@ -816,6 +917,17 @@ if NotificationViewSet: router.register("notifications", NotificationViewSet)
 if DevToolsViewSet: router.register("devtools", DevToolsViewSet)
 
 
+MAX_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB request body cap
+
+
+class PayloadTooLargeError(Exception):
+    pass
+
+
+class BadRequestError(Exception):
+    pass
+
+
 class OmniStackHandler(BaseHTTPRequestHandler):
     def _send_response_obj(self, resp: Response):
         self.send_response(resp.status)
@@ -840,17 +952,36 @@ class OmniStackHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(parsed.query)
         body = {}
-        content_len = int(self.headers.get("Content-Length", 0))
-        if content_len > 0:
-            raw_body = self.rfile.read(content_len).decode("utf-8")
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is not None:
             try:
-                body = json.loads(raw_body)
-            except Exception:
-                body = {"raw": raw_body}
+                content_len = int(raw_cl)
+            except ValueError:
+                raise BadRequestError("Invalid Content-Length header")
+            if content_len < 0:
+                raise BadRequestError("Negative Content-Length header")
+            if content_len > MAX_BODY_BYTES:
+                raise PayloadTooLargeError(f"Request body exceeds {MAX_BODY_BYTES} bytes limit")
+            if content_len > 0:
+                raw_bytes = self.rfile.read(min(content_len, MAX_BODY_BYTES))
+                try:
+                    raw_body = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise BadRequestError("Request body must be valid UTF-8")
+                try:
+                    body = json.loads(raw_body)
+                except json.JSONDecodeError:
+                    body = {"raw": raw_body}
         return parsed.path, query, body
 
     def _dispatch(self, method):
-        path, query, body = self._parse_request()
+        try:
+            path, query, body = self._parse_request()
+        except PayloadTooLargeError as exc:
+            return self._send_response_obj(Response({"detail": str(exc)}, 413))
+        except BadRequestError as exc:
+            return self._send_response_obj(Response({"detail": str(exc)}, 400))
+
         if path == "/" or path == "/health":
             return self._send_response_obj(Response({
                 "service": "OmniStack Cloud API",
@@ -886,9 +1017,9 @@ class OmniStackHandler(BaseHTTPRequestHandler):
 
 def run_server(port=8000):
     init_db()
-    server_address = ("", port)
+    server_address = ("127.0.0.1", port)
     httpd = HTTPServer(server_address, OmniStackHandler)
-    print(f"[*] OmniStack Cloud REST API running at http://localhost:{port}/")
+    print(f"[*] OmniStack Cloud REST API running at http://127.0.0.1:{port}/")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1073,29 +1204,58 @@ venv/
 '''
 }
 
-def prepare_initial_repo():
-    import shutil
-    if REPO_ROOT.exists():
-        shutil.rmtree(REPO_ROOT)
-    REPO_ROOT.mkdir(parents=True, exist_ok=True)
-    
+def validate_repo_root(path: Path) -> Path:
+    resolved = path.resolve()
+    projects_dir = (PROJECT_ROOT / "projects").resolve()
+    if resolved != EXPECTED_REPO_ROOT or projects_dir not in resolved.parents:
+        raise RuntimeError(
+            f"Refusing to touch path outside expected repository target: {resolved} "
+            f"(expected {EXPECTED_REPO_ROOT})"
+        )
+    return resolved
+
+
+def prepare_initial_repo(reset: bool = False):
+    target_root = validate_repo_root(REPO_ROOT)
+    if target_root.exists():
+        if not reset:
+            if sys.stdin.isatty():
+                answer = input(
+                    f"[!] Target directory already exists and will be wiped:\n    {target_root}\n"
+                    f"    Continue? [y/N]: "
+                ).strip().lower()
+                if answer not in ("y", "yes"):
+                    raise SystemExit("Aborted. Re-run with --reset to wipe without prompting.")
+            else:
+                raise SystemExit(
+                    f"Refusing to delete existing directory {target_root} in non-interactive mode. "
+                    f"Pass --reset to confirm deletion."
+                )
+        shutil.rmtree(target_root)
+    target_root.mkdir(parents=True, exist_ok=True)
+
     # Write base files
     for rel_path, content in BASE_FILES.items():
-        dest = REPO_ROOT / rel_path
+        dest = target_root / rel_path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content)
 
     # Init dft
-    run_cmd("dft init")
-    run_cmd("dft add .")
-    run_cmd('dft commit -m "feat(core): initialize OmniStack Cloud full-stack skeleton"')
+    run_cmd(["dft", "init"])
+    run_cmd(["dft", "add", "."])
+    run_cmd(["dft", "commit", "-m", "feat(core): initialize OmniStack Cloud full-stack skeleton"])
     print("[+] Prepared fresh OmniStack repository under Draft VCS.")
 
+
 def run_cmd(cmd, cwd=REPO_ROOT):
-    p = subprocess.run(cmd, cwd=cwd, shell=True, capture_output=True, text=True)
+    if isinstance(cmd, (str, bytes)):
+        raise TypeError("run_cmd() requires a sequence of arguments, not a shell string")
+    args = [str(a) for a in cmd]
+    p = subprocess.run(args, cwd=cwd, shell=False, capture_output=True, text=True)
     if p.returncode != 0:
-        raise RuntimeError(f"Command failed [{p.returncode}]: {cmd}\nStdout: {p.stdout}\nStderr: {p.stderr}")
+        raise RuntimeError(f"Command failed [{p.returncode}]: {args}\nStdout: {p.stdout}\nStderr: {p.stderr}")
     return (p.stdout + ("\n" + p.stderr if p.stderr else "")).strip()
+
 
 def run_agent_lifecycle(spec):
     agent_id = spec["id"]
@@ -1107,21 +1267,21 @@ def run_agent_lifecycle(spec):
     log = []
 
     # Step 1: Register Agent Identity & Heartbeat
-    run_cmd(f"dft agent register {agent_id} --type ai")
-    run_cmd(f"dft heartbeat {agent_id}")
+    run_cmd(["dft", "agent", "register", agent_id, "--type", "ai"])
+    run_cmd(["dft", "heartbeat", agent_id])
     log.append(f"[{agent_id}] Registered identity & reported heartbeat")
 
     # Step 2: Claim File Territory
     for path in claims:
-        run_cmd(f"dft claim {path}")
+        run_cmd(["dft", "claim", path])
     log.append(f"[{agent_id}] Claimed territory: {', '.join(claims)}")
 
     # Step 3: Spawn Parallel Dimension (CoW APFS clonefile)
-    run_cmd(f"dft dimension create {dim_name}")
+    run_cmd(["dft", "dimension", "create", dim_name])
     log.append(f"[{agent_id}] Spawned dimension: {dim_name}")
 
     # Step 4: Check Radar
-    radar_out = run_cmd("dft radar")
+    radar_out = run_cmd(["dft", "radar"])
     log.append(f"[{agent_id}] Radar scanned ({len(radar_out.splitlines())} lines)")
 
     # Step 5: Implement code in Dimension workspace
@@ -1132,26 +1292,37 @@ def run_agent_lifecycle(spec):
         dest.write_text(content)
 
     # Step 6: Stage and commit inside dimension workspace
-    run_cmd("dft add .", cwd=dim_ws)
-    run_cmd(f'dft commit -m "{commit_msg}"', cwd=dim_ws)
+    run_cmd(["dft", "add", "."], cwd=dim_ws)
+    run_cmd(["dft", "commit", "-m", commit_msg], cwd=dim_ws)
     log.append(f"[{agent_id}] Staged and committed isolated change")
 
     # Step 7: Predictive conflict detection (Foresee)
-    foresee_out = run_cmd(f"dft foresee {dim_name} mainline")
+    foresee_out = run_cmd(["dft", "foresee", dim_name, "mainline"])
     log.append(f"[{agent_id}] Foresee check complete: {foresee_out}")
 
     # Step 8: Yield territory
     for path in claims:
-        run_cmd(f"dft yield {path}")
+        run_cmd(["dft", "yield", path])
     log.append(f"[{agent_id}] Yielded territory: {', '.join(claims)}")
 
     dt = time.time() - t0
     return agent_id, dim_name, dt, log
 
+
 def main():
+    parser = argparse.ArgumentParser(
+        description="Execute a 10-agent parallel swarm demo on Draft VCS."
+    )
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Allow wiping and recreating projects/omnistack_fullstack without prompting.",
+    )
+    args = parser.parse_args()
+
     print(f"=== Starting 10-Agent Swarm Concurrency Run on Draft VCS ===")
     print(f"Repository: {REPO_ROOT}")
-    prepare_initial_repo()
+    prepare_initial_repo(reset=args.reset)
     start_time = time.time()
 
     # Run all 10 agents concurrently using ThreadPoolExecutor
@@ -1172,7 +1343,7 @@ def main():
     print(f"\n[+] All 10 Agents completed parallel execution in {total_agent_time:.3f}s!")
 
     # Verify active dimensions
-    dims = run_cmd("dft dimension list")
+    dims = run_cmd(["dft", "dimension", "list"])
     print(f"\n[+] Active Dimensions:\n{dims}")
 
     # Converge all 10 dimensions into mainline
@@ -1180,23 +1351,23 @@ def main():
     t_conv = time.time()
     for spec in AGENT_SPECS:
         dim = spec["dimension"]
-        conv_out = run_cmd(f"dft converge {dim} mainline")
+        run_cmd(["dft", "converge", dim, "--into", "mainline"])
         print(f"  → Converged {dim} -> mainline")
-    
+
     print(f"[+] Convergence completed in {time.time() - t_conv:.3f}s")
 
     # Verify mainline log
-    log_summary = run_cmd("dft log -n 12")
+    log_summary = run_cmd(["dft", "log", "-n", "12"])
     print(f"\n[+] Converged Mainline Git/Draft Log:\n{log_summary}")
 
     # Destroy ephemeral dimensions
     for spec in AGENT_SPECS:
-        run_cmd(f"dft dimension destroy {spec['dimension']} --force")
+        run_cmd(["dft", "dimension", "destroy", spec["dimension"], "--force"])
     print(f"[+] Cleaned up 10 ephemeral dimensions.")
 
     # Run Full-Stack Integration Test Suite on Converged Mainline
     print("\n[+] Running Full-Stack Integration Test Suite on Converged Mainline...")
-    test_out = run_cmd("python3 -m unittest discover -s tests -p 'test_*.py'")
+    test_out = run_cmd([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"])
     print(test_out)
     print("\n[✔] SUCCESS: Full-Stack Project with 10 Parallel Agents Fully Built & Verified!")
 

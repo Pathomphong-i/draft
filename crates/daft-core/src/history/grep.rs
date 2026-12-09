@@ -70,8 +70,19 @@ pub fn grep(
             .ok_or_else(|| DaftError::Config("Cannot grep worktree in a bare repository".into()))?;
 
         for entry in index.entries() {
-            let full_path = workdir.join(&entry.path);
-            if !full_path.is_file() {
+            if entry.stage() != crate::index::Stage::Normal {
+                continue;
+            }
+            let Ok((_, full_path)) = crate::path_safety::safe_resolve_worktree_path(
+                workdir,
+                std::path::Path::new(&entry.path),
+            ) else {
+                continue;
+            };
+            let is_regular = fs::symlink_metadata(&full_path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if !is_regular {
                 continue;
             }
             if let Ok(bytes) = fs::read(&full_path) {

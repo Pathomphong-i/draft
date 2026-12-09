@@ -14,40 +14,88 @@ pub use unified::{
 
 use crate::cas::{ObjectId, ObjectStore, ObjectType};
 use crate::error::DaftError;
-use crate::index::Index;
+use crate::index::{Index, IndexTime, Stage};
 use crate::object::Commit;
+use crate::path_safety::hash_file_as_blob;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+fn metadata_mtime(meta: &fs::Metadata) -> IndexTime {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| IndexTime {
+            sec: d.as_secs() as u32,
+            nsec: d.subsec_nanos(),
+        })
+        .unwrap_or_default()
+}
+
 /// Computes the diff between the working tree and the staging index.
-/// Only inspects files tracked in the index (untracked files are ignored by diff).
+/// Only inspects `Stage::Normal` tracked entries and avoids decompressing CAS blobs
+/// for unchanged files by checking stat metadata and streaming SHA-256 hashes.
 pub fn diff_worktree_to_index(
     workdir: &Path,
     index: &Index,
     cas: &ObjectStore,
 ) -> Result<Vec<FilePatch>, DaftError> {
     let mut patches = Vec::new();
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
 
     for entry in index.entries() {
-        let file_path = workdir.join(&entry.path);
-        let old_raw = cas.read_raw(&entry.oid)?;
+        if entry.stage() != Stage::Normal {
+            continue;
+        }
 
-        if !file_path.exists() {
-            // Tracked in index but deleted from worktree
-            let patch = generate_file_patch(Some(&entry.path), None, Some(&old_raw.data), None, 3);
-            patches.push(patch);
-        } else if file_path.is_file() {
-            let disk_bytes = fs::read(&file_path)?;
-            if disk_bytes != old_raw.data {
-                let patch = generate_file_patch(
-                    Some(&entry.path),
-                    Some(&entry.path),
-                    Some(&old_raw.data),
-                    Some(&disk_bytes),
-                    3,
-                );
+        let file_path = workdir.join(&entry.path);
+        match fs::symlink_metadata(&file_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Tracked in index but deleted from worktree
+                let old_raw = cas.read_raw(&entry.oid)?;
+                let patch =
+                    generate_file_patch(Some(&entry.path), None, Some(&old_raw.data), None, 3);
                 patches.push(patch);
+            }
+            Err(e) => return Err(DaftError::Io(e)),
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+
+                // Fast path: if file_size and mtime match and file isn't racily fresh (older than 1s), skip
+                let disk_mtime = metadata_mtime(&meta);
+                if entry.mtime.sec != 0
+                    && disk_mtime == entry.mtime
+                    && meta.len() == entry.file_size as u64
+                    && now_sec > disk_mtime.sec.saturating_add(1)
+                {
+                    continue;
+                }
+
+                // Stream-hash disk file to avoid reading & decompressing unchanged CAS blobs
+                if meta.len() == entry.file_size as u64 {
+                    let (disk_oid, _) = hash_file_as_blob(&file_path)?;
+                    if disk_oid == entry.oid {
+                        continue;
+                    }
+                }
+
+                let old_raw = cas.read_raw(&entry.oid)?;
+                let disk_bytes = fs::read(&file_path)?;
+                if disk_bytes != old_raw.data {
+                    let patch = generate_file_patch(
+                        Some(&entry.path),
+                        Some(&entry.path),
+                        Some(&old_raw.data),
+                        Some(&disk_bytes),
+                        3,
+                    );
+                    patches.push(patch);
+                }
             }
         }
     }
@@ -68,7 +116,9 @@ pub fn diff_index_to_tree(
 
     let mut index_files = BTreeMap::new();
     for entry in index.entries() {
-        index_files.insert(entry.path.clone(), (entry.mode, entry.oid));
+        if entry.stage() == Stage::Normal {
+            index_files.insert(entry.path.clone(), (entry.mode, entry.oid));
+        }
     }
 
     let mut all_paths = BTreeMap::new();

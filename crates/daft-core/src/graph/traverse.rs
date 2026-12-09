@@ -90,5 +90,14 @@ pub fn walk_commits(
         }
     }
 
+    if result.len() < reachable.len() {
+        let cycle_oid = in_degree
+            .iter()
+            .find_map(|(id, &deg)| if deg > 0 { Some(*id) } else { None })
+            .or_else(|| reachable.iter().next().copied())
+            .unwrap_or(ObjectId::ZERO);
+        return Err(GraphError::CycleDetected(cycle_oid));
+    }
+
     Ok(result)
 }

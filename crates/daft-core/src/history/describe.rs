@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub fn describe(
     repo: &Repository,
     rev: Option<&str>,
-    _tags: bool,
+    tags: bool,
     always: bool,
 ) -> Result<String, DaftError> {
     let target_oid = if let Some(r) = rev {
@@ -27,6 +27,16 @@ pub fn describe(
     for t_name in tag_names {
         let tag_ref = format!("refs/tags/{}", t_name);
         if let Ok(target) = repo.refs().resolve(&tag_ref) {
+            if !tags {
+                let is_annotated = repo
+                    .cas()
+                    .read_header(&target)
+                    .map(|(ty, _)| ty == crate::cas::ObjectType::Tag)
+                    .unwrap_or(false);
+                if !is_annotated {
+                    continue;
+                }
+            }
             let commit_oid = tag_manager.peel_to_commit(target).unwrap_or(target);
             commit_to_tags.entry(commit_oid).or_default().push(t_name);
         }
@@ -55,13 +65,11 @@ pub fn describe(
             }
         }
 
-        if let Ok(raw) = repo.cas().read_raw(&curr) {
-            if let Ok(commit) = Commit::deserialize(&raw.data) {
-                for parent in commit.parents {
-                    if visited.insert(parent) {
-                        queue.push_back((parent, dist + 1));
-                    }
-                }
+        let raw = repo.cas().read_raw(&curr)?;
+        let commit = Commit::deserialize(&raw.data)?;
+        for parent in commit.parents {
+            if visited.insert(parent) {
+                queue.push_back((parent, dist + 1));
             }
         }
     }

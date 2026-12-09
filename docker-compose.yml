@@ -7,13 +7,30 @@ services:
     container_name: draft-server
     restart: unless-stopped
     ports:
-      - "3333:3333"
+      # Bind to loopback only by default so plaintext HTTP is not exposed on 0.0.0.0.
+      # To expose externally, place a TLS-terminating reverse proxy (e.g. Caddy, Nginx,
+      # or Traefik) in front of 127.0.0.1:3333 rather than publishing 0.0.0.0:3333 directly.
+      - "127.0.0.1:3333:3333"
     volumes:
       - draft-data:/data
     environment:
-      - DFT_HOST=0.0.0.0
-      - DFT_PORT=3333
-      - DFT_DATA_DIR=/data
+      DFT_HOST: "0.0.0.0"
+      DFT_PORT: "3333"
+      DFT_DATA_DIR: "/data"
+      # Fail fast if DFT_ADMIN_PASS is unset so the default fallback password is never used silently.
+      DFT_ADMIN_PASS: "${DFT_ADMIN_PASS:?Set DFT_ADMIN_PASS before starting}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 256
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${DFT_PORT:-3333}/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 volumes:
   draft-data:

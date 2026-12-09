@@ -1,6 +1,8 @@
 use crate::error::SyncError;
+use crate::io_util::{rotate_log_if_needed, FileLockGuard, MAX_LOG_SIZE_BYTES};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -33,7 +35,10 @@ pub struct ConflictLogger;
 impl ConflictLogger {
     pub fn append(cronos_dir: &Path, entry: &SyncLogEntry) -> Result<(), SyncError> {
         fs::create_dir_all(cronos_dir)?;
+        let _lock = FileLockGuard::acquire(&cronos_dir.join(".sync.log.lock"))?;
         let log_file = cronos_dir.join("sync.log");
+        rotate_log_if_needed(&log_file, MAX_LOG_SIZE_BYTES)?;
+
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -49,6 +54,10 @@ impl ConflictLogger {
         cronos_dir: &Path,
         limit: Option<usize>,
     ) -> Result<Vec<SyncLogEntry>, SyncError> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+
         let log_file = cronos_dir.join("sync.log");
         if !log_file.exists() {
             return Ok(Vec::new());
@@ -56,24 +65,34 @@ impl ConflictLogger {
 
         let file = fs::File::open(&log_file)?;
         let reader = BufReader::new(file);
-        let mut entries = Vec::new();
-
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<SyncLogEntry>(&line) {
-                entries.push(entry);
-            }
-        }
 
         if let Some(n) = limit {
-            if entries.len() > n {
-                entries = entries.into_iter().rev().take(n).rev().collect();
+            let mut ring: VecDeque<SyncLogEntry> = VecDeque::with_capacity(n.min(1024));
+            for line in reader.lines() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<SyncLogEntry>(&line) {
+                    if ring.len() == n {
+                        ring.pop_front();
+                    }
+                    ring.push_back(entry);
+                }
             }
+            Ok(ring.into_iter().collect())
+        } else {
+            let mut entries = Vec::new();
+            for line in reader.lines() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<SyncLogEntry>(&line) {
+                    entries.push(entry);
+                }
+            }
+            Ok(entries)
         }
-
-        Ok(entries)
     }
 }

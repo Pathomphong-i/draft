@@ -16,12 +16,6 @@ pub fn validate_ref_name(name: &str) -> Result<(), RefError> {
             name
         )));
     }
-    if name.ends_with(".lock") {
-        return Err(RefError::InvalidRefName(format!(
-            "ref name '{}' cannot end with '.lock'",
-            name
-        )));
-    }
     if name.contains("..") {
         return Err(RefError::InvalidRefName(format!(
             "ref name '{}' cannot contain '..'",
@@ -36,9 +30,21 @@ pub fn validate_ref_name(name: &str) -> Result<(), RefError> {
     }
 
     for comp in name.split('/') {
+        if comp.is_empty() {
+            return Err(RefError::InvalidRefName(format!(
+                "ref name '{}' contains empty component",
+                name
+            )));
+        }
         if comp.starts_with('.') || comp.ends_with('.') {
             return Err(RefError::InvalidRefName(format!(
                 "ref component '{}' cannot start or end with '.'",
+                comp
+            )));
+        }
+        if comp.ends_with(".lock") {
+            return Err(RefError::InvalidRefName(format!(
+                "ref component '{}' cannot end with '.lock'",
                 comp
             )));
         }
@@ -63,4 +69,20 @@ pub fn validate_ref_name(name: &str) -> Result<(), RefError> {
     }
 
     Ok(())
+}
+
+/// Validate a full repository reference path: must be `"HEAD"` or start with `"refs/"`
+/// and satisfy `validate_ref_name`. Prevents path traversal outside `.dft/refs/` and
+/// protects internal `.dft` files from being overwritten or read via ref APIs.
+pub fn validate_full_ref_path(name: &str) -> Result<(), RefError> {
+    if name == "HEAD" {
+        return Ok(());
+    }
+    if !name.starts_with("refs/") {
+        return Err(RefError::InvalidRefName(format!(
+            "full ref path '{}' must be 'HEAD' or start with 'refs/'",
+            name
+        )));
+    }
+    validate_ref_name(name)
 }

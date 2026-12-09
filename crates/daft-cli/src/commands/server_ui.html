@@ -566,7 +566,7 @@
   <div class="toasts" id="toasts"></div>
 
   <script>
-    const SERVER_URL = "__SERVER_URL__";
+    const SERVER_URL = __SERVER_URL_JSON__;
     const STATE = { me: null, orgs: [], tokens: [], ov: null, radar: null };
 
     document.addEventListener("click", e => {
@@ -613,6 +613,16 @@
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
+    }
+
+    function jsStr(s) {
+      return esc(
+        JSON.stringify(String(s ?? ""))
+          .replace(/</g, "\\u003c")
+          .replace(/>/g, "\\u003e")
+          .replace(/\u2028/g, "\\u2028")
+          .replace(/\u2029/g, "\\u2029")
+      );
     }
 
     function fmtBytes(n) {
@@ -813,7 +823,7 @@
             ${esc(STATE.me.username)} ▾
           </button>
           <div class="dropdown-menu">
-            <div class="dropdown-item" onclick="closeMenus(); nav('/'+encodeURIComponent('${esc(STATE.me.username)}'))">Your Projects</div>
+            <div class="dropdown-item" onclick="closeMenus(); nav('/'+encodeURIComponent(${jsStr(STATE.me.username)}))">Your Projects</div>
             <div class="dropdown-item" onclick="closeMenus(); nav('/user/settings')">Access Tokens &amp; Password</div>
             <div class="dropdown-item" onclick="closeMenus(); nav('/admin')">Server Status</div>
             <div class="dropdown-item" onclick="signOut()">Sign out</div>
@@ -859,8 +869,8 @@ dft push</pre>
             <div class="row" style="margin-bottom:8px;">
               <strong>AI Agent Instructions (<code>/SKILL.md</code>)</strong>
               <span class="spacer"></span>
-              <button class="btn btn-sm" onclick="copyText('curl -fsSL ${esc(SERVER_URL)}/SKILL.md', 'Copied curl command')">Copy URL</button>
-              <button class="btn btn-sm btn-primary" onclick="copyText(${JSON.stringify(skill).replace(/</g,'\\u003c')}, 'Copied SKILL.md')">Copy Full Prompt</button>
+              <button class="btn btn-sm" onclick="copyText(${jsStr(`curl -fsSL ${SERVER_URL}/SKILL.md`)}, 'Copied curl command')">Copy URL</button>
+              <button class="btn btn-sm btn-primary" onclick="copyText(${jsStr(skill)}, 'Copied SKILL.md')">Copy Full Prompt</button>
             </div>
             <pre class="cmd-box" style="max-height:260px; overflow:auto; white-space:pre-wrap;">${esc(skill)}</pre>
           </div>
@@ -943,7 +953,7 @@ dft push</pre>
                 <div class="muted small" style="margin-bottom:8px;">Install <code>dft</code> on another machine:</div>
                 <div class="row">
                   <code class="small" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">curl -fsSL ${esc(SERVER_URL)}/install.sh | sh</code>
-                  <button class="btn btn-sm" onclick="copyText('curl -fsSL ${esc(SERVER_URL)}/install.sh | sh')">Copy</button>
+                  <button class="btn btn-sm" onclick="copyText(${jsStr(`curl -fsSL ${SERVER_URL}/install.sh | sh`)})">Copy</button>
                 </div>
               </div>
             </div>
@@ -957,7 +967,7 @@ dft push</pre>
                       <div class="row small">
                         <strong>${esc(a.actor)}</strong>
                         <span class="muted">in</span>
-                        <a href="/${encodeURIComponent(a.owner)}/${encodeURIComponent(a.repo)}" onclick="nav('/${encodeURIComponent(a.owner)}/${encodeURIComponent(a.repo)}'); return false;">${esc(a.owner)}/${esc(a.repo)}</a>
+                        <a href="${esc(`/${encodeURIComponent(a.owner)}/${encodeURIComponent(a.repo)}`)}" onclick="nav(${jsStr(`/${encodeURIComponent(a.owner)}/${encodeURIComponent(a.repo)}`)}); return false;">${esc(a.owner)}/${esc(a.repo)}</a>
                         <span class="spacer"></span>
                         <span class="muted">${timeAgo(a.created_at)}</span>
                       </div>
@@ -978,7 +988,7 @@ dft push</pre>
         <div class="list-row">
           <div style="min-width:0; flex:1;">
             <div class="row">
-              <a style="font-size:15px; font-weight:600;" href="/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}" onclick="nav('/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}'); return false;">
+              <a style="font-size:15px; font-weight:600;" href="${esc(`/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}`)}" onclick="nav(${jsStr(`/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}`)}); return false;">
                 ${esc(r.full_name)}
               </a>
               ${r.private ? `<span class="badge badge-amber">Private</span>` : ""}
@@ -1033,36 +1043,36 @@ dft push</pre>
               <div class="repo-top">
                 <div>
                   <div class="row">
-                    <a style="font-size:18px; font-weight:500;" href="/${encodeURIComponent(m.owner)}" onclick="nav('/${encodeURIComponent(m.owner)}'); return false;">${esc(m.owner)}</a>
+                    <a style="font-size:18px; font-weight:500;" href="${esc(`/${encodeURIComponent(m.owner)}`)}" onclick="nav(${jsStr(`/${encodeURIComponent(m.owner)}`)}); return false;">${esc(m.owner)}</a>
                     <span class="muted">/</span>
-                    <a style="font-size:18px; font-weight:700;" href="/${encodeURIComponent(m.owner)}/${encodeURIComponent(m.name)}" onclick="nav('/${encodeURIComponent(m.owner)}/${encodeURIComponent(m.name)}'); return false;">${esc(m.name)}</a>
+                    <a style="font-size:18px; font-weight:700;" href="${esc(`/${encodeURIComponent(m.owner)}/${encodeURIComponent(m.name)}`)}" onclick="nav(${jsStr(`/${encodeURIComponent(m.owner)}/${encodeURIComponent(m.name)}`)}); return false;">${esc(m.name)}</a>
                     <span class="badge">${m.private ? "Private" : "Public"}</span>
                   </div>
                   ${m.description ? `<div class="muted small" style="margin-top:4px;">${esc(m.description)}</div>` : ""}
                 </div>
                 <div class="row">
-                  <button class="btn btn-sm" onclick="starRepo('${esc(owner)}','${esc(repo)}')">★ ${ov.starred_by_me ? "Starred" : "Star"} (${st.stars || 0})</button>
-                  <button class="btn btn-sm" onclick="forkRepo('${esc(owner)}','${esc(repo)}')">Fork (${st.forks || 0})</button>
+                  <button class="btn btn-sm" onclick="starRepo(${jsStr(owner)},${jsStr(repo)})">★ ${ov.starred_by_me ? "Starred" : "Star"} (${st.stars || 0})</button>
+                  <button class="btn btn-sm" onclick="forkRepo(${jsStr(owner)},${jsStr(repo)})">Fork (${st.forks || 0})</button>
                 </div>
               </div>
 
               <div class="tabs">
-                <div class="tab ${(rawTab==='code'||rawTab==='commits')?'active':''}" onclick="nav('${goTab('code', '&ref='+encodeURIComponent(selectedRef))}')">
+                <div class="tab ${(rawTab==='code'||rawTab==='commits')?'active':''}" onclick="nav(${jsStr(goTab('code', '&ref='+encodeURIComponent(selectedRef)))})">
                   Code
                 </div>
-                <div class="tab ${rawTab==='workspaces'?'active':''}" onclick="nav('${goTab('workspaces')}')">
+                <div class="tab ${rawTab==='workspaces'?'active':''}" onclick="nav(${jsStr(goTab('workspaces'))})">
                   Workspaces <span class="tab-count">${st.dimensions || 0}</span>
                 </div>
-                <div class="tab ${rawTab==='pulls'?'active':''}" onclick="nav('${goTab('pulls')}')">
+                <div class="tab ${rawTab==='pulls'?'active':''}" onclick="nav(${jsStr(goTab('pulls'))})">
                   Merge Requests <span class="tab-count">${st.open_pulls || 0}</span>
                 </div>
-                <div class="tab ${rawTab==='agents'?'active':''}" onclick="nav('${goTab('agents')}')">
+                <div class="tab ${rawTab==='agents'?'active':''}" onclick="nav(${jsStr(goTab('agents'))})">
                   Agents &amp; File Locks ${hotCount ? `<span class="badge badge-amber" style="padding:0 6px;">${hotCount} overlap</span>` : ""}
                 </div>
-                <div class="tab ${rawTab==='issues'?'active':''}" onclick="nav('${goTab('issues')}')">
+                <div class="tab ${rawTab==='issues'?'active':''}" onclick="nav(${jsStr(goTab('issues'))})">
                   Tasks <span class="tab-count">${st.open_issues || 0}</span>
                 </div>
-                <div class="tab ${rawTab==='settings'?'active':''}" onclick="nav('${goTab('settings')}')">
+                <div class="tab ${rawTab==='settings'?'active':''}" onclick="nav(${jsStr(goTab('settings'))})">
                   Settings
                 </div>
               </div>
@@ -1106,7 +1116,7 @@ dft push</pre>
 dft add . &amp;&amp; dft commit -m "Initial commit"
 dft remote add origin ${esc(ov.clone_url)}
 dft push -u origin ${esc(def)} --all</pre>
-              <button class="btn btn-primary" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&newfile=1&ref=${encodeURIComponent(ref)}')">+ Create First File</button>
+              <button class="btn btn-primary" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&newfile=1&ref=${encodeURIComponent(ref)}`)})">+ Create First File</button>
             </div>
           </div>
         `;
@@ -1119,7 +1129,7 @@ dft push -u origin ${esc(def)} --all</pre>
       const wsStrip = `
         <div class="ws-strip">
           <span class="muted small" style="padding:0 6px; font-weight:600;">Workspaces:</span>
-          <button class="ws-pill ${(ref===def || ref==='mainline') ? 'active' : ''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(def)}')">
+          <button class="ws-pill ${(ref===def || ref==='mainline') ? 'active' : ''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(def)}`)})">
             <span class="dot dot-blue"></span>
             ${esc(def)} <span class="muted small">(main)</span>
           </button>
@@ -1129,16 +1139,16 @@ dft push -u origin ${esc(def)} --all</pre>
               : mx.foresee.has_conflicts ? "dot-red"
               : Number(mx.foresee.entropy || 0) === 0 ? "dot-muted" : "dot-green";
             return `
-              <button class="ws-pill ${ref===d.name ? 'active' : ''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(d.name)}')" title="Parallel workspace '${esc(d.name)}'">
+              <button class="ws-pill ${ref===d.name ? 'active' : ''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(d.name)}`)})" title="Parallel workspace '${esc(d.name)}'">
                 <span class="dot ${dotCls}"></span>
                 ${esc(d.name)}
               </button>
             `;
           }).join("")}
-          <button class="btn btn-sm" style="margin-left:4px;" onclick="openNewWorkspaceModal('${esc(owner)}','${esc(repo)}','${esc(ref)}')">+ New Workspace</button>
+          <button class="btn btn-sm" style="margin-left:4px;" onclick="openNewWorkspaceModal(${jsStr(owner)},${jsStr(repo)},${jsStr(ref)})">+ New Workspace</button>
           <span class="spacer"></span>
-          <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=commits&ref=${encodeURIComponent(ref)}')">History (${ov.stats?.commits || 0})</button>
-          <button class="btn btn-sm" onclick="copyText('dft clone ${esc(ov.clone_url)}', 'Clone command copied')">Clone URL</button>
+          <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=commits&ref=${encodeURIComponent(ref)}`)})">History (${ov.stats?.commits || 0})</button>
+          <button class="btn btn-sm" onclick="copyText(${jsStr(`dft clone ${ov.clone_url}`)}, 'Clone command copied')">Clone URL</button>
         </div>
       `;
 
@@ -1154,7 +1164,7 @@ dft push -u origin ${esc(def)} --all</pre>
                 ${mergeStatusBadge(f)}
                 <span>Workspace <strong>${esc(ref)}</strong> edits ${(f.conflicting_files||[]).length} file(s) that also changed in <code>${esc(def)}</code>: <code>${esc((f.conflicting_files||[]).slice(0,3).join(", "))}${(f.conflicting_files||[]).length>3?"…":""}</code></span>
               </div>
-              <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&new=1&head=${encodeURIComponent(ref)}&base=${encodeURIComponent(def)}')">Inspect Diff</button>
+              <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&new=1&head=${encodeURIComponent(ref)}&base=${encodeURIComponent(def)}`)})">Inspect Diff</button>
             </div>
           `;
         } else if (Number(f.entropy || 0) > 0) {
@@ -1165,8 +1175,8 @@ dft push -u origin ${esc(def)} --all</pre>
                 <span>Workspace <strong>${esc(ref)}</strong> has changes ready to merge cleanly into <code>${esc(def)}</code>.</span>
               </div>
               <div class="row">
-                <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&new=1&head=${encodeURIComponent(ref)}&base=${encodeURIComponent(def)}')">Review Changes</button>
-                <button class="btn btn-sm btn-success" onclick="mergeWorkspaceNow('${esc(owner)}','${esc(repo)}','${esc(ref)}')">Merge into ${esc(def)}</button>
+                <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&new=1&head=${encodeURIComponent(ref)}&base=${encodeURIComponent(def)}`)})">Review Changes</button>
+                <button class="btn btn-sm btn-success" onclick="mergeWorkspaceNow(${jsStr(owner)},${jsStr(repo)},${jsStr(ref)})">Merge into ${esc(def)}</button>
               </div>
             </div>
           `;
@@ -1183,7 +1193,7 @@ dft push -u origin ${esc(def)} --all</pre>
               <div class="field"><label class="label">Content</label><textarea id="fBody" class="editor"></textarea></div>
               <div class="field"><label class="label">Commit Message</label><input id="fMsg" type="text" placeholder="Add new file" /></div>
               <div class="row">
-                <button class="btn btn-primary" onclick="saveFile('${esc(owner)}','${esc(repo)}','${esc(ref)}')">Save &amp; Commit</button>
+                <button class="btn btn-primary" onclick="saveFile(${jsStr(owner)},${jsStr(repo)},${jsStr(ref)})">Save &amp; Commit</button>
                 <button class="btn" onclick="history.back()">Cancel</button>
               </div>
             </div>
@@ -1203,8 +1213,8 @@ dft push -u origin ${esc(def)} --all</pre>
                 <div class="field"><textarea id="fBody" class="editor">${esc(blob.content || "")}</textarea></div>
                 <div class="field"><label class="label">Commit Message</label><input id="fMsg" type="text" value="Update ${esc(filePath)}" /></div>
                 <div class="row">
-                  <button class="btn btn-primary" onclick="saveFile('${esc(owner)}','${esc(repo)}','${esc(ref)}')">Commit Changes</button>
-                  <button class="btn" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}&blob=${encodeURIComponent(filePath)}')">Cancel</button>
+                  <button class="btn btn-primary" onclick="saveFile(${jsStr(owner)},${jsStr(repo)},${jsStr(ref)})">Commit Changes</button>
+                  <button class="btn" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}&blob=${encodeURIComponent(filePath)}`)})">Cancel</button>
                 </div>
               </div>
             </div>
@@ -1217,16 +1227,16 @@ dft push -u origin ${esc(def)} --all</pre>
           <div class="card">
             <div class="card-head">
               <div class="row">
-                <a href="/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}'); return false;">${esc(repo)}</a>
+                <a href="${esc(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}`)}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}`)}); return false;">${esc(repo)}</a>
                 <span class="muted">/</span>
                 <strong>${esc(filePath)}</strong>
                 <span class="muted small">${blob.lines || 0} lines · ${fmtBytes(blob.size)}</span>
               </div>
               <div class="row">
-                <button class="btn btn-sm" onclick="compareFileAcrossWorkspaces('${esc(owner)}','${esc(repo)}','${esc(filePath)}')">Compare Across Workspaces</button>
-                ${!blob.is_binary ? `<button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}&blob=${encodeURIComponent(filePath)}&edit=1')">Edit</button>` : ""}
+                <button class="btn btn-sm" onclick="compareFileAcrossWorkspaces(${jsStr(owner)},${jsStr(repo)},${jsStr(filePath)})">Compare Across Workspaces</button>
+                ${!blob.is_binary ? `<button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}&blob=${encodeURIComponent(filePath)}&edit=1`)})">Edit</button>` : ""}
                 <a class="btn btn-sm" href="${esc(blob.raw_url)}" target="_blank">Raw</a>
-                <button class="btn btn-sm btn-danger" onclick="deleteFile('${esc(owner)}','${esc(repo)}','${esc(ref)}','${esc(filePath)}')">Delete</button>
+                <button class="btn btn-sm btn-danger" onclick="deleteFile(${jsStr(owner)},${jsStr(repo)},${jsStr(ref)},${jsStr(filePath)})">Delete</button>
               </div>
             </div>
             <div style="overflow-x:auto;">
@@ -1249,7 +1259,7 @@ dft push -u origin ${esc(def)} --all</pre>
       const getIndicators = (p, isDir) => {
         const out = [];
         const hz = hotZones.find(h => isDir ? h.path.startsWith(p + "/") : h.path === p);
-        if (hz) out.push(`<span class="badge badge-amber" title="Edited in multiple workspaces: ${(hz.dimensions||[]).join(', ')}">Edited in ${hz.touch_count} workspaces</span>`);
+        if (hz) out.push(`<span class="badge badge-amber" title="Edited in multiple workspaces: ${esc((hz.dimensions||[]).join(', '))}">Edited in ${esc(hz.touch_count)} workspaces</span>`);
         Object.values(claims).forEach(c => {
           const cp = (c.path || "").replace(/\/+$/, "");
           if (cp && (p === cp || p.startsWith(cp + "/"))) out.push(`<span class="badge badge-purple">In use by ${esc(c.agent || c.dimension)}</span>`);
@@ -1272,14 +1282,14 @@ dft push -u origin ${esc(def)} --all</pre>
               ${dirPath ? `<span class="badge mono">/${esc(dirPath)}</span>` : ""}
             </div>
             <div class="row">
-              ${lc ? `<a class="mono small muted" href="#" onclick="showCommitModal('${esc(owner)}','${esc(repo)}','${esc(lc.hash || lc.id)}'); return false;">${esc(lc.short_hash || lc.short_id)} · ${timeAgo(lc.timestamp)}</a>` : ""}
-              <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&newfile=1&ref=${encodeURIComponent(ref)}&dir=${encodeURIComponent(dirPath)}')">+ New File</button>
+              ${lc ? `<a class="mono small muted" href="#" onclick="showCommitModal(${jsStr(owner)},${jsStr(repo)},${jsStr(lc.hash || lc.id)}); return false;">${esc(lc.short_hash || lc.short_id)} · ${timeAgo(lc.timestamp)}</a>` : ""}
+              <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&newfile=1&ref=${encodeURIComponent(ref)}&dir=${encodeURIComponent(dirPath)}`)})">+ New File</button>
             </div>
           </div>
           <table class="file-table">
             <tbody>
               ${dirPath ? `
-                <tr style="cursor:pointer;" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}&path=${encodeURIComponent(parentDir)}')">
+                <tr style="cursor:pointer;" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}&path=${encodeURIComponent(parentDir)}`)})">
                   <td colspan="3">📁 <a>..</a></td>
                 </tr>
               ` : ""}
@@ -1288,15 +1298,15 @@ dft push -u origin ${esc(def)} --all</pre>
                   ? `/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}&path=${encodeURIComponent(e.path)}`
                   : `/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}&blob=${encodeURIComponent(e.path)}`;
                 return `
-                  <tr style="cursor:pointer;" onclick="nav('${url}')">
+                  <tr style="cursor:pointer;" onclick="nav(${jsStr(url)})">
                     <td>
                       <span style="margin-right:8px;">${e.is_dir ? "📁" : "📄"}</span>
-                      <a href="${url}" onclick="event.stopPropagation(); nav('${url}'); return false;" style="color:var(--text); font-weight:${e.is_dir ? '600' : '400'};">${esc(e.name)}</a>
+                      <a href="${esc(url)}" onclick="event.stopPropagation(); nav(${jsStr(url)}); return false;" style="color:var(--text); font-weight:${e.is_dir ? '600' : '400'};">${esc(e.name)}</a>
                       <span style="margin-left:8px;">${getIndicators(e.path, e.is_dir)}</span>
                     </td>
                     <td class="muted small" style="text-align:right; width:100px;">${e.is_dir ? "" : fmtBytes(e.size)}</td>
                     <td style="text-align:right; width:110px;">
-                      ${!e.is_dir && dims.length > 0 ? `<button class="btn btn-sm" onclick="event.stopPropagation(); compareFileAcrossWorkspaces('${esc(owner)}','${esc(repo)}','${esc(e.path)}')">Compare</button>` : ""}
+                      ${!e.is_dir && dims.length > 0 ? `<button class="btn btn-sm" onclick="event.stopPropagation(); compareFileAcrossWorkspaces(${jsStr(owner)},${jsStr(repo)},${jsStr(e.path)})">Compare</button>` : ""}
                     </td>
                   </tr>
                 `;
@@ -1336,12 +1346,12 @@ dft push -u origin ${esc(def)} --all</pre>
           </div>
           <span class="spacer"></span>
           ${cleanDims.length > 0 ? `
-            <button class="btn btn-success" onclick="mergeAllCleanWorkspaces('${esc(owner)}','${esc(repo)}')">
+            <button class="btn btn-success" onclick="mergeAllCleanWorkspaces(${jsStr(owner)},${jsStr(repo)})">
               Merge All Ready (${cleanDims.length}) into ${esc(def)}
             </button>
           ` : ""}
-          <button class="btn" onclick="syncMainToAll('${esc(owner)}','${esc(repo)}')" title="dft cascade">Sync ${esc(def)} → All Workspaces</button>
-          <button class="btn btn-primary" onclick="openNewWorkspaceModal('${esc(owner)}','${esc(repo)}','${esc(def)}')">+ New Workspace</button>
+          <button class="btn" onclick="syncMainToAll(${jsStr(owner)},${jsStr(repo)})" title="dft cascade">Sync ${esc(def)} → All Workspaces</button>
+          <button class="btn btn-primary" onclick="openNewWorkspaceModal(${jsStr(owner)},${jsStr(repo)},${jsStr(def)})">+ New Workspace</button>
         </div>
 
         <div class="card">
@@ -1354,7 +1364,7 @@ dft push -u origin ${esc(def)} --all</pre>
               </div>
               <div class="muted small" style="margin-top:4px;">${esc(ov.head_commit?.summary || "Default stable timeline")}</div>
             </div>
-            <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(def)}')">Browse Files</button>
+            <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(def)}`)})">Browse Files</button>
           </div>
 
           ${dims.length === 0 ? `
@@ -1383,10 +1393,10 @@ dft push -u origin ${esc(def)} --all</pre>
                   ` : ""}
                 </div>
                 <div class="row">
-                  <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(d.name)}')">Open Files</button>
-                  <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&new=1&head=${encodeURIComponent(d.name)}&base=${encodeURIComponent(def)}')">Compare</button>
-                  ${canMergeClean ? `<button class="btn btn-sm btn-success" onclick="mergeWorkspaceNow('${esc(owner)}','${esc(repo)}','${esc(d.name)}')">Merge into ${esc(def)}</button>` : ""}
-                  <button class="btn btn-sm btn-danger" onclick="deleteWorkspace('${esc(owner)}','${esc(repo)}','${esc(d.name)}')">Delete</button>
+                  <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(d.name)}`)})">Open Files</button>
+                  <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&new=1&head=${encodeURIComponent(d.name)}&base=${encodeURIComponent(def)}`)})">Compare</button>
+                  ${canMergeClean ? `<button class="btn btn-sm btn-success" onclick="mergeWorkspaceNow(${jsStr(owner)},${jsStr(repo)},${jsStr(d.name)})">Merge into ${esc(def)}</button>` : ""}
+                  <button class="btn btn-sm btn-danger" onclick="deleteWorkspace(${jsStr(owner)},${jsStr(repo)},${jsStr(d.name)})">Delete</button>
                 </div>
               </div>
             `;
@@ -1397,9 +1407,9 @@ dft push -u origin ${esc(def)} --all</pre>
           <div class="card-head">
             <span>Visual Workspace Graph</span>
             <div class="row">
-              <button class="btn btn-sm ${fmt==='svg'?'btn-primary':''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=workspaces&fmt=svg')">Diagram</button>
-              <button class="btn btn-sm ${fmt==='ascii'?'btn-primary':''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=workspaces&fmt=ascii')">Text Graph</button>
-              <button class="btn btn-sm" onclick="saveCheckpoint('${esc(owner)}','${esc(repo)}')">Save Backup Snapshot</button>
+              <button class="btn btn-sm ${fmt==='svg'?'btn-primary':''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=workspaces&fmt=svg`)})">Diagram</button>
+              <button class="btn btn-sm ${fmt==='ascii'?'btn-primary':''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=workspaces&fmt=ascii`)})">Text Graph</button>
+              <button class="btn btn-sm" onclick="saveCheckpoint(${jsStr(owner)},${jsStr(repo)})">Save Backup Snapshot</button>
             </div>
           </div>
           <div class="card-body" style="overflow-x:auto; background:#080b10;">
@@ -1427,12 +1437,12 @@ dft push -u origin ${esc(def)} --all</pre>
       box.innerHTML = `
         <div class="row" style="margin-bottom:14px;">
           <div class="subnav" style="margin-bottom:0;">
-            <button class="subnav-btn ${st==='open'?'active':''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&state=open')">Open (${d.open_count||0})</button>
-            <button class="subnav-btn ${st==='merged'?'active':''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&state=merged')">Merged (${d.merged_count||0})</button>
-            <button class="subnav-btn ${st==='closed'?'active':''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&state=closed')">Closed (${d.closed_count||0})</button>
+            <button class="subnav-btn ${st==='open'?'active':''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&state=open`)})">Open (${d.open_count||0})</button>
+            <button class="subnav-btn ${st==='merged'?'active':''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&state=merged`)})">Merged (${d.merged_count||0})</button>
+            <button class="subnav-btn ${st==='closed'?'active':''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&state=closed`)})">Closed (${d.closed_count||0})</button>
           </div>
           <span class="spacer"></span>
-          <button class="btn btn-primary" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&new=1')">+ New Merge Request</button>
+          <button class="btn btn-primary" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&new=1`)})">+ New Merge Request</button>
         </div>
 
         <div class="card">
@@ -1442,11 +1452,12 @@ dft push -u origin ${esc(def)} --all</pre>
             </div>
           ` : list.map(item => {
             const p = item.pull;
+            const prUrl = `/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&pr=${p.number}`;
             return `
               <div class="list-row">
                 <div>
                   <div class="row">
-                    <a style="font-size:14.5px; font-weight:600;" href="/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&pr=${p.number}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls&pr=${p.number}'); return false;">
+                    <a style="font-size:14.5px; font-weight:600;" href="${esc(prUrl)}" onclick="nav(${jsStr(prUrl)}); return false;">
                       #${p.number} ${esc(p.title)}
                     </a>
                     ${item.foresee ? mergeStatusBadge(item.foresee) : `<span class="badge">${esc(p.state)}</span>`}
@@ -1477,11 +1488,11 @@ dft push -u origin ${esc(def)} --all</pre>
           <div class="card-body">
             <div class="row" style="margin-bottom:14px;">
               <span class="muted">Merge from:</span>
-              <select id="mrHead" style="width:210px;" onchange="refreshCompare('${esc(owner)}','${esc(repo)}')">
+              <select id="mrHead" style="width:210px;" onchange="refreshCompare(${jsStr(owner)},${jsStr(repo)})">
                 ${refs.map(r => `<option value="${esc(r)}" ${r===head?'selected':''}>${esc(r)}</option>`).join("")}
               </select>
               <span class="muted">into:</span>
-              <select id="mrBase" style="width:210px;" onchange="refreshCompare('${esc(owner)}','${esc(repo)}')">
+              <select id="mrBase" style="width:210px;" onchange="refreshCompare(${jsStr(owner)},${jsStr(repo)})">
                 ${refs.map(r => `<option value="${esc(r)}" ${r===base?'selected':''}>${esc(r)}</option>`).join("")}
               </select>
               ${cmp?.foresee ? mergeStatusBadge(cmp.foresee) : ""}
@@ -1489,8 +1500,8 @@ dft push -u origin ${esc(def)} --all</pre>
             <div class="field"><label class="label">Title</label><input id="mrTitle" type="text" value="Merge ${esc(head)} into ${esc(base)}" /></div>
             <div class="field"><label class="label">Description (optional)</label><textarea id="mrBody" rows="3" placeholder="Summary of changes..."></textarea></div>
             <div class="row">
-              <button class="btn btn-primary" onclick="createMergeReq('${esc(owner)}','${esc(repo)}')">Create Merge Request</button>
-              <button class="btn" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls')">Cancel</button>
+              <button class="btn btn-primary" onclick="createMergeReq(${jsStr(owner)},${jsStr(repo)})">Create Merge Request</button>
+              <button class="btn" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls`)})">Cancel</button>
             </div>
           </div>
         </div>
@@ -1537,14 +1548,14 @@ dft push -u origin ${esc(def)} --all</pre>
               <span class="muted small"><code>${esc(pr.head_ref)}</code> → <code>${esc(pr.base_ref)}</code></span>
               ${cmp.foresee ? mergeStatusBadge(cmp.foresee) : ""}
             </div>
-            <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls')">← Back</button>
+            <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=pulls`)})">← Back</button>
           </div>
           <div class="card-body">
             ${pr.body ? renderMd(pr.body) : `<div class="muted small">No description.</div>`}
             ${pr.state === "open" ? `
               <div class="row" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border-soft);">
-                <button class="btn btn-success" onclick="executeMergeReq('${esc(owner)}','${esc(repo)}',${pr.number})">Merge Now</button>
-                <button class="btn btn-danger" onclick="closeMergeReq('${esc(owner)}','${esc(repo)}',${pr.number})">Close</button>
+                <button class="btn btn-success" onclick="executeMergeReq(${jsStr(owner)},${jsStr(repo)},${Number(pr.number)})">Merge Now</button>
+                <button class="btn btn-danger" onclick="closeMergeReq(${jsStr(owner)},${jsStr(repo)},${Number(pr.number)})">Close</button>
               </div>
             ` : ""}
           </div>
@@ -1559,7 +1570,7 @@ dft push -u origin ${esc(def)} --all</pre>
             ${(pr.comments || []).map(c => `<div style="padding:8px 0; border-bottom:1px solid var(--border-soft);"><strong>${esc(c.author)}</strong> <span class="muted small">${timeAgo(c.created_at)}</span><div style="margin-top:3px;">${esc(c.body)}</div></div>`).join("")}
             <div class="row" style="margin-top:10px;">
               <input id="mrComment" type="text" placeholder="Write a comment..." style="flex:1;" />
-              <button class="btn btn-primary" onclick="postMergeComment('${esc(owner)}','${esc(repo)}',${pr.number})">Comment</button>
+              <button class="btn btn-primary" onclick="postMergeComment(${jsStr(owner)},${jsStr(repo)},${Number(pr.number)})">Comment</button>
             </div>
           </div>
         </div>
@@ -1580,7 +1591,7 @@ dft push -u origin ${esc(def)} --all</pre>
       const agents = radar.agents || [];
       const msgs = radar.messages || [];
 
-      const navSec = s => `nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=agents&sec=${s}')`;
+      const navSec = s => `nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=agents&sec=${s}`)})`;
 
       let content = "";
       if (sec === "locks") {
@@ -1590,8 +1601,8 @@ dft push -u origin ${esc(def)} --all</pre>
               <div class="card-head"><span>Overlapping Edits Detected (${hot.length})</span><span class="muted small">Files modified in 2+ workspaces simultaneously</span></div>
               ${hot.map(h => `
                 <div class="list-row">
-                  <div><code>${esc(h.path)}</code> <span class="muted small">edited in ${(h.dimensions||[]).join(", ")}</span></div>
-                  <button class="btn btn-sm" onclick="compareFileAcrossWorkspaces('${esc(owner)}','${esc(repo)}','${esc(h.path)}')">Compare Versions</button>
+                  <div><code>${esc(h.path)}</code> <span class="muted small">edited in ${esc((h.dimensions||[]).join(", "))}</span></div>
+                  <button class="btn btn-sm" onclick="compareFileAcrossWorkspaces(${jsStr(owner)},${jsStr(repo)},${jsStr(h.path)})">Compare Versions</button>
                 </div>
               `).join("")}
             </div>
@@ -1608,7 +1619,7 @@ dft push -u origin ${esc(def)} --all</pre>
                 </div>
                 <div class="row" style="margin-bottom:14px;">
                   <input id="clAgent" type="text" placeholder="Owner / Agent name" style="flex:1;" />
-                  <button class="btn btn-primary" onclick="addClaim('${esc(owner)}','${esc(repo)}')">Claim Path</button>
+                  <button class="btn btn-primary" onclick="addClaim(${jsStr(owner)},${jsStr(repo)})">Claim Path</button>
                 </div>
                 ${claims.length === 0 ? `<div class="muted small">No active file claims.</div>` : claims.map(c => `
                   <div class="row" style="padding:8px 0; border-bottom:1px solid var(--border-soft);">
@@ -1616,7 +1627,7 @@ dft push -u origin ${esc(def)} --all</pre>
                     <span class="badge badge-purple">${esc(c.dimension)}</span>
                     <span class="muted small">${esc(c.agent || "")}</span>
                     <span class="spacer"></span>
-                    <button class="btn btn-sm" onclick="releaseClaim('${esc(owner)}','${esc(repo)}','${esc(c.path)}')">Release</button>
+                    <button class="btn btn-sm" onclick="releaseClaim(${jsStr(owner)},${jsStr(repo)},${jsStr(c.path)})">Release</button>
                   </div>
                 `).join("")}
               </div>
@@ -1632,7 +1643,7 @@ dft push -u origin ${esc(def)} --all</pre>
                 </div>
                 <div class="row" style="margin-bottom:14px;">
                   <input id="fnReason" type="text" placeholder="Reason (optional)" style="flex:1;" />
-                  <button class="btn btn-primary" onclick="addFence('${esc(owner)}','${esc(repo)}')">Lock Path</button>
+                  <button class="btn btn-primary" onclick="addFence(${jsStr(owner)},${jsStr(repo)})">Lock Path</button>
                 </div>
                 ${fences.length === 0 ? `<div class="muted small">No protected file locks.</div>` : fences.map(f => `
                   <div class="row" style="padding:8px 0; border-bottom:1px solid var(--border-soft);">
@@ -1640,7 +1651,7 @@ dft push -u origin ${esc(def)} --all</pre>
                     <span class="badge badge-red">Only ${esc(f.dimension)}</span>
                     <span class="muted small">${esc(f.reason || "")}</span>
                     <span class="spacer"></span>
-                    <button class="btn btn-sm" onclick="removeFence('${esc(owner)}','${esc(repo)}','${esc(f.path)}')">Unlock</button>
+                    <button class="btn btn-sm" onclick="removeFence(${jsStr(owner)},${jsStr(repo)},${jsStr(f.path)})">Unlock</button>
                   </div>
                 `).join("")}
               </div>
@@ -1652,7 +1663,7 @@ dft push -u origin ${esc(def)} --all</pre>
           <div class="card">
             <div class="card-head">
               <span>Auto-Sync Files Between Workspaces (Entanglement)</span>
-              <button class="btn btn-sm" onclick="runAutoSyncNow('${esc(owner)}','${esc(repo)}')">Sync Now</button>
+              <button class="btn btn-sm" onclick="runAutoSyncNow(${jsStr(owner)},${jsStr(repo)})">Sync Now</button>
             </div>
             <div class="card-body">
               <p class="muted small" style="margin-top:0;">
@@ -1663,7 +1674,7 @@ dft push -u origin ${esc(def)} --all</pre>
                 <select id="enD2">${dims.map((d, i) => `<option value="${esc(d)}" ${i===1?'selected':''}>${esc(d)}</option>`).join("")}</select>
                 <div class="row" style="flex-wrap:nowrap;">
                   <input id="enPath" type="text" placeholder="File pattern (e.g. SKILL.md)" />
-                  <button class="btn btn-primary" onclick="addAutoSync('${esc(owner)}','${esc(repo)}')">Link</button>
+                  <button class="btn btn-primary" onclick="addAutoSync(${jsStr(owner)},${jsStr(repo)})">Link</button>
                 </div>
               </div>
               ${rules.length === 0 ? `<div class="muted small">No auto-sync links configured.</div>` : rules.map(r => `
@@ -1673,7 +1684,7 @@ dft push -u origin ${esc(def)} --all</pre>
                   <span class="badge badge-blue">${esc(r.dim2)}</span>
                   <code>${esc(r.paths)}</code>
                   <span class="spacer"></span>
-                  <button class="btn btn-sm btn-danger" onclick="removeAutoSync('${esc(owner)}','${esc(repo)}','${esc(r.id)}')">Remove</button>
+                  <button class="btn btn-sm btn-danger" onclick="removeAutoSync(${jsStr(owner)},${jsStr(repo)},${jsStr(r.id)})">Remove</button>
                 </div>
               `).join("")}
             </div>
@@ -1689,14 +1700,14 @@ dft push -u origin ${esc(def)} --all</pre>
                   <input id="agName" type="text" placeholder="Agent name (e.g. claude-backend)" />
                   <select id="agDim">${dims.map(d => `<option value="${esc(d)}">Workspace: ${esc(d)}</option>`).join("")}</select>
                 </div>
-                <button class="btn btn-primary" style="margin-bottom:14px;" onclick="addAgent('${esc(owner)}','${esc(repo)}')">Register Agent</button>
+                <button class="btn btn-primary" style="margin-bottom:14px;" onclick="addAgent(${jsStr(owner)},${jsStr(repo)})">Register Agent</button>
                 ${agents.length === 0 ? `<div class="muted small">No agents registered yet.</div>` : agents.map(a => `
                   <div class="row" style="padding:9px 0; border-bottom:1px solid var(--border-soft);">
                     <strong>${esc(a.name || a.id)}</strong>
                     <span class="badge badge-purple">${esc(a.assigned_dimension || a.dimension || def)}</span>
                     <span class="muted small">Active ${timeAgo(a.last_heartbeat)}</span>
                     <span class="spacer"></span>
-                    <button class="btn btn-sm" onclick="pingAgent('${esc(owner)}','${esc(repo)}','${esc(a.name || a.id)}')">Ping</button>
+                    <button class="btn btn-sm" onclick="pingAgent(${jsStr(owner)},${jsStr(repo)},${jsStr(a.name || a.id)})">Ping</button>
                   </div>
                 `).join("")}
               </div>
@@ -1707,7 +1718,7 @@ dft push -u origin ${esc(def)} --all</pre>
               <div class="card-body">
                 <div class="row" style="margin-bottom:12px;">
                   <input id="mBody" type="text" placeholder="Post a status note for other workspaces/agents..." style="flex:1;" />
-                  <button class="btn btn-primary" onclick="sendMsg('${esc(owner)}','${esc(repo)}')">Send</button>
+                  <button class="btn btn-primary" onclick="sendMsg(${jsStr(owner)},${jsStr(repo)})">Send</button>
                 </div>
                 ${msgs.length === 0 ? `<div class="muted small">No messages yet.</div>` : msgs.map(m => `
                   <div style="padding:8px 0; border-bottom:1px solid var(--border-soft);">
@@ -1755,8 +1766,8 @@ dft push -u origin ${esc(def)} --all</pre>
                 ${iss.assignee ? `<span class="badge badge-purple">Assigned: ${esc(iss.assignee)}</span>` : ""}
               </div>
               <div class="row">
-                <button class="btn btn-sm" onclick="setTaskState('${esc(owner)}','${esc(repo)}',${iss.number},'${iss.state==='open'?'closed':'open'}')">${iss.state==='open'?'Close Task':'Reopen'}</button>
-                <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues')">← Back</button>
+                <button class="btn btn-sm" onclick="setTaskState(${jsStr(owner)},${jsStr(repo)},${Number(iss.number)},${jsStr(iss.state==='open'?'closed':'open')})">${iss.state==='open'?'Close Task':'Reopen'}</button>
+                <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues`)})">← Back</button>
               </div>
             </div>
             <div class="card-body">
@@ -1765,7 +1776,7 @@ dft push -u origin ${esc(def)} --all</pre>
                 ${(iss.comments || []).map(c => `<div style="padding:7px 0; border-bottom:1px solid var(--border-soft);"><strong>${esc(c.author)}</strong> <span class="muted small">${timeAgo(c.created_at)}</span><div>${esc(c.body)}</div></div>`).join("")}
                 <div class="row" style="margin-top:10px;">
                   <input id="tComment" type="text" placeholder="Add a comment..." style="flex:1;" />
-                  <button class="btn btn-primary" onclick="postTaskComment('${esc(owner)}','${esc(repo)}',${iss.number})">Comment</button>
+                  <button class="btn btn-primary" onclick="postTaskComment(${jsStr(owner)},${jsStr(repo)},${Number(iss.number)})">Comment</button>
                 </div>
               </div>
             </div>
@@ -1779,15 +1790,17 @@ dft push -u origin ${esc(def)} --all</pre>
         <div class="layout-sidebar">
           <div>
             <div class="subnav">
-              <button class="subnav-btn ${st==='open'?'active':''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues&state=open')">Open (${d.open_count||0})</button>
-              <button class="subnav-btn ${st==='closed'?'active':''}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues&state=closed')">Closed (${d.closed_count||0})</button>
+              <button class="subnav-btn ${st==='open'?'active':''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues&state=open`)})">Open (${d.open_count||0})</button>
+              <button class="subnav-btn ${st==='closed'?'active':''}" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues&state=closed`)})">Closed (${d.closed_count||0})</button>
             </div>
             <div class="card">
-              ${(d.issues || []).length === 0 ? `<div class="card-body muted" style="text-align:center; padding:28px;">No ${esc(st)} tasks.</div>` : (d.issues || []).map(i => `
+              ${(d.issues || []).length === 0 ? `<div class="card-body muted" style="text-align:center; padding:28px;">No ${esc(st)} tasks.</div>` : (d.issues || []).map(i => {
+                const issUrl = `/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues&issue=${i.number}`;
+                return `
                 <div class="list-row">
                   <div>
                     <div class="row">
-                      <a style="font-weight:600;" href="/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues&issue=${i.number}" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=issues&issue=${i.number}'); return false;">
+                      <a style="font-weight:600;" href="${esc(issUrl)}" onclick="nav(${jsStr(issUrl)}); return false;">
                         #${i.number} ${esc(i.title)}
                       </a>
                       ${i.assignee ? `<span class="badge badge-purple">${esc(i.assignee)}</span>` : ""}
@@ -1795,7 +1808,8 @@ dft push -u origin ${esc(def)} --all</pre>
                     <div class="muted small" style="margin-top:3px;">Opened by ${esc(i.author)} · ${timeAgo(i.updated_at)}</div>
                   </div>
                 </div>
-              `).join("")}
+              `;
+              }).join("")}
             </div>
           </div>
 
@@ -1805,7 +1819,7 @@ dft push -u origin ${esc(def)} --all</pre>
               <div class="field"><label class="label">Title</label><input id="ntTitle" type="text" placeholder="Task summary" /></div>
               <div class="field"><label class="label">Assignee / Agent (optional)</label><input id="ntAssign" type="text" placeholder="e.g. agent-alpha" /></div>
               <div class="field"><label class="label">Details</label><textarea id="ntBody" rows="3"></textarea></div>
-              <button class="btn btn-primary" style="width:100%;" onclick="createTask('${esc(owner)}','${esc(repo)}')">Create Task</button>
+              <button class="btn btn-primary" style="width:100%;" onclick="createTask(${jsStr(owner)},${jsStr(repo)})">Create Task</button>
             </div>
           </div>
         </div>
@@ -1823,8 +1837,8 @@ dft push -u origin ${esc(def)} --all</pre>
 
       box.innerHTML = `
         <div class="row" style="margin-bottom:14px;">
-          <button class="btn btn-sm" onclick="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}')">← Back to Files</button>
-          <select style="width:220px;" onchange="nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=commits&ref='+encodeURIComponent(this.value))">
+          <button class="btn btn-sm" onclick="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(ref)}`)})">← Back to Files</button>
+          <select style="width:220px;" onchange="nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=commits&ref=`)}+encodeURIComponent(this.value))">
             ${allRefs.map(r => `<option value="${esc(r)}" ${r===ref?'selected':''}>Workspace: ${esc(r)}</option>`).join("")}
           </select>
         </div>
@@ -1836,7 +1850,7 @@ dft push -u origin ${esc(def)} --all</pre>
                 <div style="font-weight:600;">${esc(c.summary)}</div>
                 <div class="muted small">${esc(c.author || c.author_name)} · ${timeAgo(c.timestamp)}</div>
               </div>
-              <button class="btn btn-sm mono" onclick="showCommitModal('${esc(owner)}','${esc(repo)}','${esc(c.hash || c.id)}')">${esc(c.short_hash || c.short_id)}</button>
+              <button class="btn btn-sm mono" onclick="showCommitModal(${jsStr(owner)},${jsStr(repo)},${jsStr(c.hash || c.id)})">${esc(c.short_hash || c.short_id)}</button>
             </div>
           `).join("")}
         </div>
@@ -1854,9 +1868,9 @@ dft push -u origin ${esc(def)} --all</pre>
             <div class="field"><label class="label">Topics (comma separated)</label><input id="sTopics" type="text" value="${esc((m.topics || []).join(', '))}" /></div>
             <div class="field"><label class="row"><input id="sPriv" type="checkbox" ${m.private ? 'checked' : ''} style="width:auto;" /> Private project</label></div>
             <div class="row">
-              <button class="btn btn-primary" onclick="saveSettings('${esc(owner)}','${esc(repo)}')">Save Changes</button>
+              <button class="btn btn-primary" onclick="saveSettings(${jsStr(owner)},${jsStr(repo)})">Save Changes</button>
               <span class="spacer"></span>
-              <button class="btn btn-danger" onclick="removeRepo('${esc(owner)}','${esc(repo)}')">Delete Project</button>
+              <button class="btn btn-danger" onclick="removeRepo(${jsStr(owner)},${jsStr(repo)})">Delete Project</button>
             </div>
           </div>
         </div>
@@ -1873,7 +1887,7 @@ dft push -u origin ${esc(def)} --all</pre>
           <p class="muted small" style="margin-top:0;">Creates an isolated workspace branching from <code>${esc(fromRef)}</code> so you or an AI agent can work in parallel.</p>
           <div class="field"><label class="label">Workspace Name</label><input id="nwName" type="text" placeholder="e.g. feature-login or agent-ui" /></div>
           <div class="field"><label class="label">Start From</label><input id="nwFrom" type="text" value="${esc(fromRef)}" /></div>
-          <button class="btn btn-primary" onclick="createWorkspace('${esc(owner)}','${esc(repo)}')">Create Workspace</button>
+          <button class="btn btn-primary" onclick="createWorkspace(${jsStr(owner)},${jsStr(repo)})">Create Workspace</button>
         `
       );
     }
@@ -1954,7 +1968,7 @@ dft push -u origin ${esc(def)} --all</pre>
                   <strong>${esc(o.dimension)}</strong>
                   ${o.exists ? `<span class="muted small">${o.lines} lines · ${fmtBytes(o.size)}</span>` : `<span class="badge">Not in this workspace</span>`}
                 </div>
-                ${o.exists ? `<button class="btn btn-sm" onclick="closeModal(); nav('/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(o.dimension)}&blob=${encodeURIComponent(d.path)}')">Open</button>` : ""}
+                ${o.exists ? `<button class="btn btn-sm" onclick="closeModal(); nav(${jsStr(`/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?tab=code&ref=${encodeURIComponent(o.dimension)}&blob=${encodeURIComponent(d.path)}`)})">Open</button>` : ""}
               </div>
               ${o.exists ? `<pre class="cmd-box" style="max-height:180px; overflow:auto; border:none; border-radius:0;">${esc(o.content)}</pre>` : ""}
             </div>
@@ -2206,16 +2220,19 @@ dft push -u origin ${esc(def)} --all</pre>
           </div>
         </div>
         <div class="card">
-          ${items.length === 0 ? `<div class="card-body muted">No merge requests.</div>` : items.map(x => `
+          ${items.length === 0 ? `<div class="card-body muted">No merge requests.</div>` : items.map(x => {
+            const url = `/${encodeURIComponent(x.owner)}/${encodeURIComponent(x.repo)}?tab=pulls&pr=${x.pull.number}`;
+            return `
             <div class="list-row">
               <div>
-                <a style="font-weight:600;" href="/${encodeURIComponent(x.owner)}/${encodeURIComponent(x.repo)}?tab=pulls&pr=${x.pull.number}" onclick="nav('/${encodeURIComponent(x.owner)}/${encodeURIComponent(x.repo)}?tab=pulls&pr=${x.pull.number}'); return false;">
+                <a style="font-weight:600;" href="${esc(url)}" onclick="nav(${jsStr(url)}); return false;">
                   ${esc(x.owner)}/${esc(x.repo)} #${x.pull.number} — ${esc(x.pull.title)}
                 </a>
                 <div class="muted small" style="margin-top:3px;"><code>${esc(x.pull.head_ref)}</code> → <code>${esc(x.pull.base_ref)}</code> · ${timeAgo(x.pull.updated_at)}</div>
               </div>
             </div>
-          `).join("")}
+          `;
+          }).join("")}
         </div>
       `;
     }
@@ -2234,16 +2251,19 @@ dft push -u origin ${esc(def)} --all</pre>
           </div>
         </div>
         <div class="card">
-          ${items.length === 0 ? `<div class="card-body muted">No tasks found.</div>` : items.map(x => `
+          ${items.length === 0 ? `<div class="card-body muted">No tasks found.</div>` : items.map(x => {
+            const url = `/${encodeURIComponent(x.owner)}/${encodeURIComponent(x.repo)}?tab=issues&issue=${x.issue.number}`;
+            return `
             <div class="list-row">
               <div>
-                <a style="font-weight:600;" href="/${encodeURIComponent(x.owner)}/${encodeURIComponent(x.repo)}?tab=issues&issue=${x.issue.number}" onclick="nav('/${encodeURIComponent(x.owner)}/${encodeURIComponent(x.repo)}?tab=issues&issue=${x.issue.number}'); return false;">
+                <a style="font-weight:600;" href="${esc(url)}" onclick="nav(${jsStr(url)}); return false;">
                   ${esc(x.owner)}/${esc(x.repo)} #${x.issue.number} — ${esc(x.issue.title)}
                 </a>
                 <div class="muted small" style="margin-top:3px;">@${esc(x.issue.author)} · ${timeAgo(x.issue.updated_at)}</div>
               </div>
             </div>
-          `).join("")}
+          `;
+          }).join("")}
         </div>
       `;
     }
@@ -2320,7 +2340,7 @@ dft push -u origin ${esc(def)} --all</pre>
                   <strong>${esc(t.name)}</strong>
                   <code class="muted small">${esc(t.prefix)}...</code>
                   <span class="spacer"></span>
-                  <button class="btn btn-sm btn-danger" onclick="delToken('${esc(t.id)}')">Revoke</button>
+                  <button class="btn btn-sm btn-danger" onclick="delToken(${jsStr(t.id)})">Revoke</button>
                 </div>
               `).join("") || `<div class="muted small">No tokens created yet.</div>`}
             </div>
@@ -2343,7 +2363,7 @@ dft push -u origin ${esc(def)} --all</pre>
       document.getElementById("newTokArea").innerHTML = `
         <div class="status-bar clean" style="margin-bottom:10px;">
           <code style="word-break:break-all;">${esc(r.token)}</code>
-          <button class="btn btn-sm" onclick="copyText('${esc(r.token)}')">Copy</button>
+          <button class="btn btn-sm" onclick="copyText(${jsStr(r.token)})">Copy</button>
         </div>
       `;
     }

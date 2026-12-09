@@ -12,6 +12,15 @@ pub struct ReflogEntry {
     pub message: String,
 }
 
+fn sanitize_reflog_field(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
 impl ReflogEntry {
     pub fn new(
         old_oid: ObjectId,
@@ -34,15 +43,19 @@ impl ReflogEntry {
     }
 
     pub fn format_line(&self) -> String {
+        let name = sanitize_reflog_field(&self.committer_name);
+        let email = sanitize_reflog_field(&self.committer_email);
+        let tz = sanitize_reflog_field(&self.tz_offset);
+        let msg = sanitize_reflog_field(&self.message);
         format!(
             "{} {} {} <{}> {} {}\t{}\n",
             self.old_oid.to_hex(),
             self.new_oid.to_hex(),
-            self.committer_name,
-            self.committer_email,
+            name,
+            email,
             self.timestamp,
-            self.tz_offset,
-            self.message
+            tz,
+            msg
         )
     }
 
@@ -66,13 +79,24 @@ impl ReflogEntry {
         let new_oid = ObjectId::from_hex(new_hex)
             .map_err(|e| ReflogError::MalformedLine(format!("invalid new oid: {}", e)))?;
 
-        // Find <email> in the remaining header string
-        let after_hashes = header[old_hex.len() + 1 + new_hex.len()..].trim_start();
+        // Strip hashes safely using `strip_prefix` (never relies on raw byte arithmetic)
+        let after_old = header
+            .trim_start()
+            .strip_prefix(old_hex)
+            .ok_or_else(|| ReflogError::MalformedLine(line.to_string()))?
+            .trim_start();
+        let after_hashes = after_old
+            .strip_prefix(new_hex)
+            .ok_or_else(|| ReflogError::MalformedLine(line.to_string()))?
+            .trim_start();
+
+        // Find <email> safely so email_end is strictly greater than email_start
         let email_start = after_hashes
             .find('<')
             .ok_or_else(|| ReflogError::MalformedLine(line.to_string()))?;
-        let email_end = after_hashes
+        let email_end = after_hashes[email_start + 1..]
             .find('>')
+            .map(|pos| email_start + 1 + pos)
             .ok_or_else(|| ReflogError::MalformedLine(line.to_string()))?;
 
         let committer_name = after_hashes[..email_start].trim().to_string();

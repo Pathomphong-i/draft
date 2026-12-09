@@ -47,29 +47,33 @@ impl TerritoryManager {
 
         let now = Utc::now();
         let claims = self.store.load_all_claims()?;
+        let mut stale_overlapping_ids: Vec<String> = Vec::new();
 
         for existing in &claims {
-            if existing.is_active(now) {
-                // Renewal if same owner
-                if existing.dimension == dimension
-                    && existing.agent_id.as_deref() == agent_id
-                    && existing.path_glob == path_glob
-                {
-                    continue;
+            if !existing.is_active(now) {
+                // Prune expired claims overlapping the requested glob so stale records don't linger
+                if patterns_overlap(&existing.path_glob, path_glob) {
+                    stale_overlapping_ids.push(existing.id.clone());
                 }
-
-                if patterns_overlap(&existing.path_glob, path_glob)
-                    && (exclusive || existing.exclusive)
-                {
-                    return Err(AwarenessError::TerritoryConflict(format!(
-                        "Path '{}' conflicts with active claim '{}' held by dimension '{}' (agent: {:?})",
-                        path_glob,
-                        existing.id,
-                        existing.dimension,
-                        existing.agent_id
-                    )));
-                }
+                continue;
             }
+
+            // Skip self-conflict for same (dimension, agent_id), matching audit.rs
+            if existing.dimension == dimension && existing.agent_id.as_deref() == agent_id {
+                continue;
+            }
+
+            if patterns_overlap(&existing.path_glob, path_glob) && (exclusive || existing.exclusive)
+            {
+                return Err(AwarenessError::TerritoryConflict(format!(
+                    "Path '{}' conflicts with active claim '{}' held by dimension '{}' (agent: {:?})",
+                    path_glob, existing.id, existing.dimension, existing.agent_id
+                )));
+            }
+        }
+
+        if !stale_overlapping_ids.is_empty() {
+            let _ = self.store.delete_claims_batch(&stale_overlapping_ids)?;
         }
 
         let new_claim = Claim::new(
@@ -94,6 +98,7 @@ impl TerritoryManager {
         let _guard = self.store.lock(agent_id, &format!("yield:{}", path_glob))?;
         let claims = self.store.load_all_claims()?;
         let mut released = Vec::new();
+        let mut to_delete = Vec::new();
 
         for claim in claims {
             let matches_path = claim.path_glob == path_glob
@@ -111,9 +116,13 @@ impl TerritoryManager {
                         continue;
                     }
                 }
-                self.store.delete_claim(&claim.id)?;
+                to_delete.push(claim.id.clone());
                 released.push(claim);
             }
+        }
+
+        if !to_delete.is_empty() {
+            self.store.delete_claims_batch(&to_delete)?;
         }
 
         Ok(released)
@@ -128,6 +137,7 @@ impl TerritoryManager {
         let _guard = self.store.lock(Some(agent_id), "yield_agent")?;
         let claims = self.store.load_all_claims()?;
         let mut released = Vec::new();
+        let mut to_delete = Vec::new();
 
         for claim in claims {
             if claim.agent_id.as_deref() == Some(agent_id) {
@@ -136,20 +146,25 @@ impl TerritoryManager {
                         continue;
                     }
                 }
-                self.store.delete_claim(&claim.id)?;
+                to_delete.push(claim.id.clone());
                 released.push(claim);
             }
+        }
+
+        if !to_delete.is_empty() {
+            self.store.delete_claims_batch(&to_delete)?;
         }
 
         Ok(released)
     }
 
-    /// Releases all claims.
+    /// Releases all claims in one batch.
     pub fn yield_all(&self) -> Result<Vec<Claim>, AwarenessError> {
         let _guard = self.store.lock(None, "yield_all")?;
         let claims = self.store.load_all_claims()?;
-        for claim in &claims {
-            self.store.delete_claim(&claim.id)?;
+        if !claims.is_empty() {
+            let ids: Vec<&str> = claims.iter().map(|c| c.id.as_str()).collect();
+            self.store.delete_claims_batch(&ids)?;
         }
         Ok(claims)
     }
@@ -165,6 +180,18 @@ impl TerritoryManager {
         reason: Option<&str>,
     ) -> Result<Fence, AwarenessError> {
         let _guard = self.store.lock(agent_id, &format!("fence:{}", path_glob))?;
+        let now = Utc::now();
+        let existing = self.store.load_all_fences()?;
+        let norm_target = normalize_glob(path_glob);
+        let stale_ids: Vec<String> = existing
+            .into_iter()
+            .filter(|f| !f.is_active(now) && normalize_glob(&f.path_glob) == norm_target)
+            .map(|f| f.id)
+            .collect();
+        if !stale_ids.is_empty() {
+            let _ = self.store.delete_fences_batch(&stale_ids)?;
+        }
+
         let new_fence = Fence::new(
             path_glob.to_string(),
             owner_dimension.map(|s| s.to_string()),
@@ -177,17 +204,47 @@ impl TerritoryManager {
         Ok(new_fence)
     }
 
-    /// Removes a fence by path glob.
+    /// Removes all fences matching `path_glob` in one batch (refreshing cache once)
+    /// and returns the first removed fence if any existed.
     pub fn unfence(&self, path_glob: &str) -> Result<Option<Fence>, AwarenessError> {
+        let removed = self.unfence_by_owner(path_glob, None)?;
+        Ok(removed.into_iter().next())
+    }
+
+    /// Removes all fences matching `path_glob` (and optionally `owner_dimension`) in one batch,
+    /// refreshing the fences cache once.
+    pub fn unfence_by_owner(
+        &self,
+        path_glob: &str,
+        owner_dimension: Option<&str>,
+    ) -> Result<Vec<Fence>, AwarenessError> {
         let _guard = self.store.lock(None, &format!("unfence:{}", path_glob))?;
         let fences = self.store.load_all_fences()?;
+        let norm_target = normalize_glob(path_glob);
+
+        let mut removed = Vec::new();
+        let mut to_delete = Vec::new();
+
         for fence in fences {
-            if fence.path_glob == path_glob {
-                self.store.delete_fence(&fence.id)?;
-                return Ok(Some(fence));
+            let glob_matches =
+                fence.path_glob == path_glob || normalize_glob(&fence.path_glob) == norm_target;
+            if !glob_matches {
+                continue;
             }
+            if let Some(owner) = owner_dimension {
+                if fence.owner_dimension.as_deref() != Some(owner) {
+                    continue;
+                }
+            }
+            to_delete.push(fence.id.clone());
+            removed.push(fence);
         }
-        Ok(None)
+
+        if !to_delete.is_empty() {
+            self.store.delete_fences_batch(&to_delete)?;
+        }
+
+        Ok(removed)
     }
 
     /// Lists active claims.
@@ -211,6 +268,9 @@ impl TerritoryManager {
     }
 
     /// Checks if staging the given paths is allowed.
+    ///
+    /// Lexically normalizes all paths and rejects escaping `..` traversals or NUL bytes
+    /// before checking against active hard fences.
     pub fn check_stage_allowed(
         &self,
         dimension: &str,
@@ -218,11 +278,13 @@ impl TerritoryManager {
     ) -> Result<(), AwarenessError> {
         let fences = self.list_fences()?;
         for path in paths {
-            let path_str = path
-                .to_string_lossy()
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_string();
+            let raw = path.to_string_lossy();
+            let path_str = glob::normalize_worktree_path(&raw).map_err(|reason| {
+                AwarenessError::General(format!(
+                    "Operation blocked by territory fence policy: unsafe path '{}': {}",
+                    raw, reason
+                ))
+            })?;
             for fence in &fences {
                 if fence.hard && fence.is_violated_by(&path_str, dimension) {
                     return Err(AwarenessError::General(format!(

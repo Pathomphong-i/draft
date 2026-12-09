@@ -8,6 +8,7 @@ pub struct RefLock {
     ref_path: PathBuf,
     lock_path: PathBuf,
     file: Option<File>,
+    written: bool,
     committed: bool,
 }
 
@@ -16,7 +17,9 @@ impl RefLock {
         ref_path: &Path,
         expected_old: Option<&ReferenceTarget>,
     ) -> Result<Self, RefError> {
-        let lock_path = PathBuf::from(format!("{}.lock", ref_path.display()));
+        let mut lock_os = ref_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
 
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)?;
@@ -38,6 +41,7 @@ impl RefLock {
             ref_path: ref_path.to_path_buf(),
             lock_path,
             file: Some(file),
+            written: false,
             committed: false,
         };
 
@@ -70,21 +74,34 @@ impl RefLock {
         })?;
 
         let content = match target {
-            ReferenceTarget::Symbolic(target_ref) => format!("ref: {}\n", target_ref),
+            ReferenceTarget::Symbolic(target_ref) => {
+                super::validate::validate_full_ref_path(target_ref)?;
+                format!("ref: {}\n", target_ref)
+            }
             ReferenceTarget::Direct(oid) => format!("{}\n", oid.to_hex()),
         };
 
         file.write_all(content.as_bytes())?;
         file.flush()?;
         file.sync_all()?;
+        self.written = true;
         Ok(())
     }
 
     pub fn commit(mut self) -> Result<(), RefError> {
+        if !self.written {
+            return Err(RefError::Io(std::io::Error::other(
+                "cannot commit ref lock without writing target first",
+            )));
+        }
+
         // Drop file handle first
         drop(self.file.take());
 
         fs::rename(&self.lock_path, &self.ref_path)?;
+        if let Some(parent) = self.ref_path.parent() {
+            let _ = File::open(parent).and_then(|d| d.sync_all());
+        }
         self.committed = true;
         Ok(())
     }

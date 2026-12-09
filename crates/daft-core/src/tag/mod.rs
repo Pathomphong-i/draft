@@ -83,6 +83,7 @@ impl<'a> TagManager<'a> {
 
     /// Deletes a tag ref.
     pub fn delete(&self, name: &str) -> Result<(), DaftError> {
+        validate_ref_name(name)?;
         let tag_ref = format!("refs/tags/{}", name);
         self.repo.refs().delete_ref(&tag_ref, None)?;
         Ok(())

@@ -1,6 +1,7 @@
 //! Multi-agent identity registry, real-time activity status, heartbeats, and Maildir messaging for Daft VCS.
 
 pub mod error;
+mod fs_util;
 pub mod heartbeat;
 pub mod identity;
 pub mod mailbox;
@@ -71,6 +72,14 @@ impl AgentManager {
         self.registry.get(name_or_id)
     }
 
+    pub fn deregister(&self, name: &str) -> Result<(), AgentError> {
+        self.registry.deregister(name)
+    }
+
+    pub fn prune_stale(&self, max_offline_secs: i64) -> Result<Vec<String>, AgentError> {
+        self.registry.prune_stale(max_offline_secs)
+    }
+
     // --- Status & Real-Time Activity ---
     pub fn status(&self, agent_name: Option<&str>) -> Result<SwarmStatusReport, AgentError> {
         self.status_agg.aggregate(agent_name)
@@ -128,5 +137,13 @@ impl AgentManager {
 
     pub fn mark_read(&self, message_id: &str, recipient: Option<&str>) -> Result<(), AgentError> {
         self.mailbox.mark_read(message_id, recipient)
+    }
+
+    pub fn prune_messages(
+        &self,
+        agent_name: &str,
+        max_read_messages: usize,
+    ) -> Result<usize, AgentError> {
+        self.mailbox.prune_messages(agent_name, max_read_messages)
     }
 }

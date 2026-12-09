@@ -1,6 +1,8 @@
 use super::error::CasError;
 use super::id::ObjectId;
+use sha2::{Digest, Sha256};
 use std::fmt;
+use std::io::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectType {
@@ -35,6 +37,49 @@ impl fmt::Display for ObjectType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.as_str())
     }
+}
+
+/// Strictly parse an ASCII canonical object size string (digits only, no '+' sign,
+/// and no leading zeroes except `"0"`).
+pub(crate) fn parse_canonical_size(size_str: &str) -> Result<usize, CasError> {
+    if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CasError::InvalidHeader(format!(
+            "header size '{}' must contain only ASCII digits",
+            size_str
+        )));
+    }
+    if size_str.len() > 1 && size_str.starts_with('0') {
+        return Err(CasError::InvalidHeader(format!(
+            "header size '{}' cannot have leading zeroes",
+            size_str
+        )));
+    }
+    size_str
+        .parse::<usize>()
+        .map_err(|e| CasError::InvalidHeader(format!("header size is not a valid integer: {e}")))
+}
+
+/// Parse a NUL-terminated framing header (`<type> <size>\0`) into `(ObjectType, declared_size)`.
+pub(crate) fn parse_header_bytes(header_with_null: &[u8]) -> Result<(ObjectType, usize), CasError> {
+    if header_with_null.last() != Some(&0) {
+        return Err(CasError::InvalidHeader(
+            "missing null byte terminator in envelope header".into(),
+        ));
+    }
+    let header = &header_with_null[..header_with_null.len() - 1];
+    let space_pos = header.iter().position(|&b| b == b' ').ok_or_else(|| {
+        CasError::InvalidHeader("missing space delimiter in envelope header".into())
+    })?;
+
+    let type_str = std::str::from_utf8(&header[..space_pos])
+        .map_err(|e| CasError::InvalidHeader(format!("header type contains invalid UTF-8: {e}")))?;
+    let object_type = ObjectType::parse(type_str)?;
+
+    let size_str = std::str::from_utf8(&header[space_pos + 1..])
+        .map_err(|e| CasError::InvalidHeader(format!("header size contains invalid UTF-8: {e}")))?;
+    let declared_size = parse_canonical_size(size_str)?;
+
+    Ok((object_type, declared_size))
 }
 
 /// In-memory representation of an uncompressed CAS object with envelope metadata.
@@ -74,37 +119,32 @@ impl RawObject {
         framed
     }
 
-    /// Compute the cryptographic SHA-256 ObjectId across the entire uncompressed framed envelope.
+    /// Compute the cryptographic SHA-256 ObjectId by streaming header + payload directly
+    /// into the SHA-256 hasher with zero payload allocation or copying.
     pub fn compute_id(&self) -> ObjectId {
-        let framed = self.framed_bytes();
-        ObjectId::hash(&framed)
+        let mut header_buf = [0u8; 32];
+        let mut cursor = std::io::Cursor::new(&mut header_buf[..]);
+        let _ = write!(
+            &mut cursor,
+            "{} {}\0",
+            self.object_type.as_str(),
+            self.data.len()
+        );
+        let header_len = cursor.position() as usize;
+
+        let mut hasher = Sha256::new();
+        hasher.update(&header_buf[..header_len]);
+        hasher.update(&self.data);
+        ObjectId::from_bytes(hasher.finalize().into())
     }
 
     /// Parse an uncompressed framed byte slice into a RawObject.
     pub fn parse_framed(bytes: &[u8]) -> Result<Self, CasError> {
-        let space_pos = bytes.iter().position(|&b| b == b' ').ok_or_else(|| {
-            CasError::InvalidHeader("missing space delimiter in envelope header".into())
+        let null_pos = bytes.iter().position(|&b| b == 0).ok_or_else(|| {
+            CasError::InvalidHeader("missing null byte terminator in envelope header".into())
         })?;
 
-        let null_pos = bytes[space_pos + 1..]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|pos| space_pos + 1 + pos)
-            .ok_or_else(|| {
-                CasError::InvalidHeader("missing null byte terminator in envelope header".into())
-            })?;
-
-        let type_str = std::str::from_utf8(&bytes[..space_pos]).map_err(|e| {
-            CasError::InvalidHeader(format!("header type contains invalid UTF-8: {e}"))
-        })?;
-        let object_type = ObjectType::parse(type_str)?;
-
-        let size_str = std::str::from_utf8(&bytes[space_pos + 1..null_pos]).map_err(|e| {
-            CasError::InvalidHeader(format!("header size contains invalid UTF-8: {e}"))
-        })?;
-        let declared_size: usize = size_str.parse().map_err(|e| {
-            CasError::InvalidHeader(format!("header size is not a valid integer: {e}"))
-        })?;
+        let (object_type, declared_size) = parse_header_bytes(&bytes[..=null_pos])?;
 
         let payload = &bytes[null_pos + 1..];
         if payload.len() != declared_size {

@@ -1,8 +1,9 @@
 use crate::error::SyncError;
+use crate::io_util::{atomic_write_bytes, FileLockGuard};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -39,22 +40,31 @@ pub struct EntangleRuleStore {
 pub struct RuleStorage;
 
 impl RuleStorage {
-    pub fn load_rules(entangle_dir: &Path) -> Result<Vec<EntangleRule>, SyncError> {
+    fn lock_path(entangle_dir: &Path) -> PathBuf {
+        entangle_dir.join(".rules.lock")
+    }
+
+    fn load_rules_unlocked(entangle_dir: &Path) -> Result<Vec<EntangleRule>, SyncError> {
         let rules_path = entangle_dir.join("rules.json");
-        if !rules_path.exists() {
+        let content = match fs::read_to_string(&rules_path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(SyncError::Io(e)),
+        };
+
+        if content.trim().is_empty() {
             return Ok(Vec::new());
         }
 
-        let content = fs::read_to_string(&rules_path)?;
-        // Handle both raw Vec<EntangleRule> and EntangleRuleStore
-        if let Ok(store) = serde_json::from_str::<EntangleRuleStore>(&content) {
-            return Ok(store.rules);
-        }
+        // Handle EntangleRuleStore, raw Vec<EntangleRule>, and legacy schema; propagate parse errors.
+        let primary_err = match serde_json::from_str::<EntangleRuleStore>(&content) {
+            Ok(store) => return Ok(store.rules),
+            Err(e) => e,
+        };
         if let Ok(rules) = serde_json::from_str::<Vec<EntangleRule>>(&content) {
             return Ok(rules);
         }
 
-        // Try backward compatibility with minimal json schema
         #[derive(Deserialize)]
         struct LegacyRule {
             dim1: String,
@@ -78,10 +88,10 @@ impl RuleStorage {
             return Ok(converted);
         }
 
-        Ok(Vec::new())
+        Err(SyncError::Json(primary_err))
     }
 
-    pub fn save_rules(entangle_dir: &Path, rules: &[EntangleRule]) -> Result<(), SyncError> {
+    fn save_rules_unlocked(entangle_dir: &Path, rules: &[EntangleRule]) -> Result<(), SyncError> {
         fs::create_dir_all(entangle_dir)?;
         let rules_path = entangle_dir.join("rules.json");
 
@@ -90,11 +100,36 @@ impl RuleStorage {
             rules: rules.to_vec(),
         };
 
-        let temp_path = entangle_dir.join(format!(".rules.{}.tmp", std::process::id()));
         let json = serde_json::to_string_pretty(&store)?;
-        fs::write(&temp_path, json)?;
-        fs::rename(temp_path, rules_path)?;
-
+        atomic_write_bytes(&rules_path, json.as_bytes())?;
         Ok(())
+    }
+
+    pub fn load_rules(entangle_dir: &Path) -> Result<Vec<EntangleRule>, SyncError> {
+        if !entangle_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let _lock = FileLockGuard::acquire(&Self::lock_path(entangle_dir))?;
+        Self::load_rules_unlocked(entangle_dir)
+    }
+
+    pub fn save_rules(entangle_dir: &Path, rules: &[EntangleRule]) -> Result<(), SyncError> {
+        fs::create_dir_all(entangle_dir)?;
+        let _lock = FileLockGuard::acquire(&Self::lock_path(entangle_dir))?;
+        Self::save_rules_unlocked(entangle_dir, rules)
+    }
+
+    pub(crate) fn update_rules<T, F>(entangle_dir: &Path, f: F) -> Result<T, SyncError>
+    where
+        F: FnOnce(&mut Vec<EntangleRule>) -> Result<(T, bool), SyncError>,
+    {
+        fs::create_dir_all(entangle_dir)?;
+        let _lock = FileLockGuard::acquire(&Self::lock_path(entangle_dir))?;
+        let mut rules = Self::load_rules_unlocked(entangle_dir)?;
+        let (out, should_save) = f(&mut rules)?;
+        if should_save {
+            Self::save_rules_unlocked(entangle_dir, &rules)?;
+        }
+        Ok(out)
     }
 }

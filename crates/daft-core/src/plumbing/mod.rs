@@ -68,6 +68,23 @@ pub fn commit_tree(
     parents: &[ObjectId],
     message: &str,
 ) -> Result<ObjectId, DaftError> {
+    let (tree_type, _) = repo.cas().read_header(tree_oid)?;
+    if tree_type != ObjectType::Tree {
+        return Err(DaftError::Config(format!(
+            "commit_tree: object {} is {}, expected tree",
+            tree_oid, tree_type
+        )));
+    }
+    for parent in parents {
+        let (parent_type, _) = repo.cas().read_header(parent)?;
+        if parent_type != ObjectType::Commit {
+            return Err(DaftError::Config(format!(
+                "commit_tree: parent {} is {}, expected commit",
+                parent, parent_type
+            )));
+        }
+    }
+
     let sig = get_signature();
     let commit = Commit::new(*tree_oid, parents.to_vec(), sig.clone(), sig, message);
     let serialized = commit.serialize();
@@ -212,12 +229,15 @@ pub fn symbolic_ref(
     name: &str,
     target: Option<&str>,
 ) -> Result<String, DaftError> {
+    crate::refs::validate_full_ref_path(name)?;
     if let Some(tgt) = target {
         let sym_target = if tgt.starts_with("refs/") {
             tgt.to_string()
         } else {
+            crate::refs::validate_ref_name(tgt)?;
             format!("refs/heads/{}", tgt)
         };
+        crate::refs::validate_full_ref_path(&sym_target)?;
         repo.refs().write_ref(
             name,
             &ReferenceTarget::Symbolic(sym_target.clone()),

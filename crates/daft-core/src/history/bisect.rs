@@ -118,7 +118,9 @@ fn compute_next_step(repo: &Repository) -> Result<BisectStep, DaftError> {
         .collect();
 
     if candidates.is_empty() {
-        return Ok(BisectStep::FoundFirstBad(bad_oid));
+        return Err(DaftError::Config(
+            "bad commit is an ancestor of (or equal to) a good commit; cannot bisect".into(),
+        ));
     }
 
     if candidates.len() == 1 {

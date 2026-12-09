@@ -36,22 +36,23 @@ impl Signature {
 
     pub fn format_tz(offset_minutes: i32) -> String {
         let sign = if offset_minutes >= 0 { '+' } else { '-' };
-        let abs = offset_minutes.abs();
+        let abs: u32 = offset_minutes.unsigned_abs();
         let hours = abs / 60;
         let mins = abs % 60;
         format!("{}{:02}{:02}", sign, hours, mins)
     }
 
     pub fn parse_tz(tz_str: &str) -> Result<i32, ObjectError> {
-        if tz_str.len() != 5 {
+        if !tz_str.is_ascii() || tz_str.len() != 5 {
             return Err(ObjectError::MalformedSignature(format!(
-                "invalid tz format '{}', expected 5 characters (+HHMM or -HHMM)",
+                "invalid tz format '{}', expected 5 ASCII characters (+HHMM or -HHMM)",
                 tz_str
             )));
         }
-        let sign = match &tz_str[0..1] {
-            "+" => 1,
-            "-" => -1,
+        let bytes = tz_str.as_bytes();
+        let sign = match bytes[0] {
+            b'+' => 1,
+            b'-' => -1,
             _ => {
                 return Err(ObjectError::MalformedSignature(format!(
                     "invalid tz sign in '{}'",
@@ -59,12 +60,24 @@ impl Signature {
                 )))
             }
         };
+        if !bytes[1..5].iter().all(|b| b.is_ascii_digit()) {
+            return Err(ObjectError::MalformedSignature(format!(
+                "invalid tz digits in '{}'",
+                tz_str
+            )));
+        }
         let hours: i32 = tz_str[1..3]
             .parse()
             .map_err(|e| ObjectError::MalformedSignature(format!("invalid tz hours: {}", e)))?;
         let mins: i32 = tz_str[3..5]
             .parse()
             .map_err(|e| ObjectError::MalformedSignature(format!("invalid tz mins: {}", e)))?;
+        if hours > 23 || mins > 59 {
+            return Err(ObjectError::MalformedSignature(format!(
+                "tz offset out of range in '{}' (hours <= 23, mins <= 59)",
+                tz_str
+            )));
+        }
         Ok(sign * (hours * 60 + mins))
     }
 

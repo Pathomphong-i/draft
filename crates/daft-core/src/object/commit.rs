@@ -84,7 +84,7 @@ impl Commit {
         let mut gpg_sig: Option<String> = None;
         let mut extra_headers = Vec::new();
 
-        let mut header_end_offset = 0;
+        let mut header_end_offset: Option<usize> = None;
         let mut current_header_name: Option<String> = None;
         let mut current_header_val = String::new();
         let mut char_idx = 0;
@@ -92,7 +92,7 @@ impl Commit {
         for line in text.split_inclusive('\n') {
             if line == "\n" || line == "\r\n" {
                 char_idx += line.len();
-                header_end_offset = char_idx;
+                header_end_offset = Some(char_idx);
                 break;
             }
 
@@ -156,10 +156,9 @@ impl Commit {
         let committer =
             committer.ok_or_else(|| ObjectError::MissingCommitHeader("committer".to_string()))?;
 
-        let message = if header_end_offset < text.len() {
-            text[header_end_offset..].to_string()
-        } else {
-            String::new()
+        let message = match header_end_offset {
+            Some(offset) if offset < text.len() => text[offset..].to_string(),
+            _ => String::new(),
         };
 
         Ok(Self {

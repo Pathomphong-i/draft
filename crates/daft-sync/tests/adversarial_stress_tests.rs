@@ -610,9 +610,16 @@ fn test_adversarial_daemon_advisory_lock_and_zombie_state() {
     // Stop daemon
     daemon.stop().unwrap();
 
+    // POSIX flock inode safety: daemon.lock inode MUST remain persistent (never unlinked),
+    // while daemon.pid is removed and the advisory lock is released.
+    let pid_file = repo.dft_dir().join("cronos/daemon.pid");
     assert!(
-        !lock_file.exists(),
-        "daemon.lock must be cleaned up after daemon.stop()"
+        !pid_file.exists(),
+        "daemon.pid must be cleaned up after daemon.stop()"
+    );
+    assert!(
+        lock_file.exists(),
+        "daemon.lock inode must remain intact to preserve POSIX flock mutual exclusion"
     );
 
     // Zombie state observation:
@@ -1066,14 +1073,21 @@ fn test_adversarial_posix_advisory_flock_concurrency_stress() {
         "Second daemon instance must fail with DaemonAlreadyRunning"
     );
 
-    // 5. Stopping daemon cleanly releases lock and removes lock file
+    // 5. Stopping daemon cleanly releases lock while preserving daemon.lock inode
     let stop_res = daemon.stop().expect("Daemon stop must succeed");
     assert!(stop_res.success);
     assert!(
         !daemon.is_running(),
         "is_running() must return false after stop"
     );
-    assert!(!lock_path.exists(), "daemon.lock must be removed on stop");
+    assert!(
+        lock_path.exists(),
+        "daemon.lock inode must remain intact on stop to prevent POSIX flock inode races"
+    );
+    assert!(
+        !repo.dft_dir().join("cronos/daemon.pid").exists(),
+        "daemon.pid must be removed on stop"
+    );
 
     // 6. After stop, another descriptor can re-acquire lock without error
     #[cfg(unix)]
@@ -1370,5 +1384,9 @@ fn test_adversarial_daemon_concurrent_flock_thread_race() {
     // Now stop the daemon
     daemon.stop().expect("Daemon stop must succeed");
     assert!(!daemon.is_running());
-    assert!(!lock_path.exists());
+    assert!(
+        lock_path.exists(),
+        "daemon.lock inode must remain intact after stop"
+    );
+    assert!(!repo.dft_dir().join("cronos/daemon.pid").exists());
 }

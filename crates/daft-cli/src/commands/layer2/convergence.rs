@@ -38,6 +38,9 @@ pub fn execute_collapse(args: CollapseArgs, json: bool) -> Result<(), CliError> 
 
     if json {
         print_output(true, &outcome, "");
+        if matches!(outcome, CollapseOutcome::Conflict { .. }) {
+            return Err(CliError::MergeConflict);
+        }
         return Ok(());
     }
 
@@ -59,6 +62,7 @@ pub fn execute_collapse(args: CollapseArgs, json: bool) -> Result<(), CliError> 
                 "Merge conflict encountered during collapse: {} files",
                 conflicting_files.len()
             );
+            return Err(CliError::MergeConflict);
         }
     }
 
@@ -89,6 +93,9 @@ pub fn execute_converge(args: ConvergeArgs, json: bool) -> Result<(), CliError> 
 
     if json {
         print_output(true, &outcome, "");
+        if matches!(outcome, ConvergeOutcome::Conflict { .. }) {
+            return Err(CliError::MergeConflict);
+        }
         return Ok(());
     }
 
@@ -110,6 +117,7 @@ pub fn execute_converge(args: ConvergeArgs, json: bool) -> Result<(), CliError> 
                 "Merge conflict encountered during converge: {} files",
                 conflicting_files.len()
             );
+            return Err(CliError::MergeConflict);
         }
     }
 
@@ -132,6 +140,9 @@ pub fn execute_cascade(args: CascadeArgs, json: bool) -> Result<(), CliError> {
 
     if json {
         print_output(true, &outcome, "");
+        if matches!(outcome, CascadeOutcome::AbortedOnConflict { .. }) {
+            return Err(CliError::MergeConflict);
+        }
         return Ok(());
     }
 
@@ -153,6 +164,7 @@ pub fn execute_cascade(args: CascadeArgs, json: bool) -> Result<(), CliError> {
                 "Cascade aborted due to conflict at dimension '{}' in files: {:?}",
                 at_dimension, conflicting_files
             );
+            return Err(CliError::MergeConflict);
         }
     }
 

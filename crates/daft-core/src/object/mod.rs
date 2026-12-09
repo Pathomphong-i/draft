@@ -80,9 +80,8 @@ impl Object {
         })?;
         let obj_type = ObjectType::parse(type_str)
             .map_err(|e| ObjectError::UnknownType(format!("invalid object type: {}", e)))?;
-        let declared_size: usize = size_str
-            .parse()
-            .map_err(|e| ObjectError::MalformedEnvelope(format!("invalid size integer: {}", e)))?;
+        let declared_size = crate::cas::object::parse_canonical_size(size_str)
+            .map_err(|e| ObjectError::MalformedEnvelope(e.to_string()))?;
         let payload = &envelope[null_pos + 1..];
         if payload.len() != declared_size {
             return Err(ObjectError::SizeMismatch {

@@ -1,6 +1,8 @@
 use crate::error::AwarenessError;
+use crate::fs_util::{is_regular_file_modified, metadata_mtime};
 use chrono::{DateTime, Utc};
 use daft_core::diff::tree::flatten_tree;
+use daft_core::index::{IndexEntry, Stage};
 use daft_core::object::Commit;
 use daft_core::Repository;
 use daft_dimension::DimensionRepository;
@@ -9,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
+
+const WATCH_CHANNEL_CAPACITY: usize = 1024;
+const MIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PathActivity {
@@ -55,16 +59,31 @@ pub enum RadarEvent {
 }
 
 pub struct WatchHandle {
-    stop_signal: Arc<AtomicBool>,
+    stop_state: Arc<(Mutex<bool>, Condvar)>,
     thread_handle: Option<JoinHandle<()>>,
 }
 
 impl WatchHandle {
-    pub fn stop(mut self) {
-        self.stop_signal.store(true, Ordering::SeqCst);
+    fn shutdown(&mut self) {
+        {
+            let (lock, cvar) = &*self.stop_state;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
         if let Some(h) = self.thread_handle.take() {
             let _ = h.join();
         }
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+}
+
+impl Drop for WatchHandle {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -85,7 +104,13 @@ impl RadarSubsystem {
             for entry in entries.flatten() {
                 if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name != "mainline" && !dims.contains(&name) {
+                    if name == "mainline"
+                        || name.starts_with('.')
+                        || daft_dimension::validate_dimension_name(&name).is_err()
+                    {
+                        continue;
+                    }
+                    if !dims.contains(&name) {
                         dims.push(name);
                     }
                 }
@@ -113,9 +138,27 @@ impl RadarSubsystem {
             }
         }
 
-        // 2. Check staged index
+        // 2. Check staged index and build O(1) lookup map for Stage::Normal entries
+        let index_exists = dim_repo.index_path().exists();
+        let index_file_mtime = fs::metadata(dim_repo.index_path())
+            .ok()
+            .map(|m| metadata_mtime(&m));
         let index = dim_repo.index().unwrap_or_default();
+        let mut index_map: HashMap<&str, &IndexEntry> =
+            HashMap::with_capacity(index.entries().len());
+
         for entry in index.entries() {
+            if entry.stage() != Stage::Normal {
+                // Unmerged conflict entries are always active
+                let mtime =
+                    DateTime::<Utc>::from_timestamp(entry.mtime.sec as i64, entry.mtime.nsec)
+                        .unwrap_or_else(Utc::now);
+                active_files.insert(entry.path.clone(), mtime);
+                continue;
+            }
+
+            index_map.insert(entry.path.as_str(), entry);
+
             let is_dirty = match head_files.get(&entry.path) {
                 Some((_mode, head_oid)) => entry.oid != *head_oid,
                 None => true,
@@ -128,9 +171,19 @@ impl RadarSubsystem {
             }
         }
 
-        // 3. Check workspace directory
+        // Detect staged deletions (present in HEAD tree, removed from existing index)
+        if index_exists {
+            let now = Utc::now();
+            for head_path in head_files.keys() {
+                if !index_map.contains_key(head_path.as_str()) {
+                    active_files.entry(head_path.clone()).or_insert(now);
+                }
+            }
+        }
+
+        // 3. Check workspace directory (skip bare repositories where workdir == dft_dir)
         let workdir = dim_repo.workdir();
-        if workdir.exists() {
+        if workdir != repo.dft_dir() && workdir.exists() {
             let ignore = daft_core::worktree::DaftIgnore::load_from_workdir(workdir);
             for entry in WalkDir::new(workdir)
                 .into_iter()
@@ -143,31 +196,49 @@ impl RadarSubsystem {
                         if ignore.is_ignored(&rel_str, false) {
                             continue;
                         }
-                        let mtime = entry
-                            .metadata()
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .map(DateTime::<Utc>::from)
-                            .unwrap_or_else(Utc::now);
 
-                        if let Some(idx_entry) = index.entries().iter().find(|e| e.path == rel_str)
-                        {
+                        if let Some(idx_entry) = index_map.get(rel_str.as_str()) {
                             if let Ok(meta) = entry.metadata() {
-                                if meta.len() != idx_entry.file_size as u64 {
+                                if is_regular_file_modified(
+                                    entry.path(),
+                                    &meta,
+                                    idx_entry,
+                                    index_file_mtime,
+                                )
+                                .unwrap_or(false)
+                                {
+                                    let mtime = meta
+                                        .modified()
+                                        .ok()
+                                        .map(DateTime::<Utc>::from)
+                                        .unwrap_or_else(Utc::now);
                                     active_files.insert(rel_str, mtime);
-                                } else if let Ok(data) = fs::read(entry.path()) {
-                                    let current_oid =
-                                        daft_core::cas::RawObject::blob(data).compute_id();
-                                    if current_oid != idx_entry.oid {
-                                        active_files.insert(rel_str, mtime);
-                                    }
                                 }
                             }
                         } else {
-                            // Untracked
+                            // Untracked file
+                            let mtime = entry
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .map(DateTime::<Utc>::from)
+                                .unwrap_or_else(Utc::now);
                             active_files.insert(rel_str, mtime);
                         }
                     }
+                }
+            }
+
+            // Detect unstaged deletions: tracked Stage::Normal entries missing on disk
+            for (&path, idx_entry) in &index_map {
+                let full_path = workdir.join(path);
+                if fs::symlink_metadata(&full_path).is_err() {
+                    let mtime = DateTime::<Utc>::from_timestamp(
+                        idx_entry.mtime.sec as i64,
+                        idx_entry.mtime.nsec,
+                    )
+                    .unwrap_or_else(Utc::now);
+                    active_files.entry(path.to_string()).or_insert(mtime);
                 }
             }
         }
@@ -243,15 +314,17 @@ impl RadarSubsystem {
     /// Checks if a specific path is being touched in any dimension.
     pub fn inspect_path(&self, target_path: &Path) -> Result<Option<PathActivity>, AwarenessError> {
         let report = self.scan(1)?;
-        let target_str = target_path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_start_matches("./")
-            .to_string();
+        let normalized = crate::territory::glob::normalize_glob(&target_path.to_string_lossy());
+        let target_str = normalized.trim_end_matches('/');
 
+        if target_str.is_empty() || target_str == "." {
+            return Ok(report.activities.into_iter().next());
+        }
+
+        let dir_prefix = format!("{}/", target_str);
         for act in report.activities {
             let act_str = act.path.to_string_lossy().replace('\\', "/");
-            if act_str == target_str || act_str.starts_with(&format!("{}/", target_str)) {
+            if act_str == target_str || act_str.starts_with(&dir_prefix) {
                 return Ok(Some(act));
             }
         }
@@ -259,23 +332,35 @@ impl RadarSubsystem {
         Ok(None)
     }
 
-    /// Starts a live watch polling loop streaming events via channel.
+    /// Starts a live watch polling loop streaming events via a bounded channel.
     pub fn watch(
         &self,
         poll_interval: Duration,
         threshold: usize,
     ) -> Result<(Receiver<RadarEvent>, WatchHandle), AwarenessError> {
-        let (tx, rx): (Sender<RadarEvent>, Receiver<RadarEvent>) = channel();
-        let stop_signal = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_signal);
+        let (tx, rx): (SyncSender<RadarEvent>, Receiver<RadarEvent>) =
+            sync_channel(WATCH_CHANNEL_CAPACITY);
+        let stop_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_clone = Arc::clone(&stop_state);
+        let effective_interval = poll_interval.max(MIN_POLL_INTERVAL);
 
         let repo_clone = Arc::clone(&self.repo);
 
         let thread_handle = thread::spawn(move || {
             let radar = RadarSubsystem::new(repo_clone);
             let mut prev_state: HashMap<PathBuf, Vec<String>> = HashMap::new();
+            let (lock, cvar) = &*stop_clone;
 
-            while !stop_clone.load(Ordering::SeqCst) {
+            loop {
+                {
+                    let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *stopped {
+                        break;
+                    }
+                }
+
+                let mut disconnected = false;
+
                 if let Ok(report) = radar.scan(threshold) {
                     let mut current_state: HashMap<PathBuf, Vec<String>> = HashMap::new();
 
@@ -288,25 +373,41 @@ impl RadarSubsystem {
                         let prev_dims = prev_state.get(&act.path);
                         let was_hot = prev_dims.map(|d| d.len() >= threshold).unwrap_or(false);
                         if !was_hot {
-                            let _ = tx.send(RadarEvent::HotZoneEntered {
+                            match tx.try_send(RadarEvent::HotZoneEntered {
                                 path: act.path.clone(),
                                 dimensions: act.dimensions.clone(),
                                 touch_count: act.touch_count,
-                            });
+                            }) {
+                                Ok(()) | Err(TrySendError::Full(_)) => {}
+                                Err(TrySendError::Disconnected(_)) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
                         }
                     }
 
                     // Check cleared hot zones
-                    for (prev_path, prev_dims) in &prev_state {
-                        if prev_dims.len() >= threshold {
-                            let curr_dims = current_state.get(prev_path);
-                            let is_still_hot =
-                                curr_dims.map(|d| d.len() >= threshold).unwrap_or(false);
-                            if !is_still_hot {
-                                let _ = tx.send(RadarEvent::HotZoneCleared {
-                                    path: prev_path.clone(),
-                                    remaining_dimensions: curr_dims.cloned().unwrap_or_default(),
-                                });
+                    if !disconnected {
+                        for (prev_path, prev_dims) in &prev_state {
+                            if prev_dims.len() >= threshold {
+                                let curr_dims = current_state.get(prev_path);
+                                let is_still_hot =
+                                    curr_dims.map(|d| d.len() >= threshold).unwrap_or(false);
+                                if !is_still_hot {
+                                    match tx.try_send(RadarEvent::HotZoneCleared {
+                                        path: prev_path.clone(),
+                                        remaining_dimensions: curr_dims
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                    }) {
+                                        Ok(()) | Err(TrySendError::Full(_)) => {}
+                                        Err(TrySendError::Disconnected(_)) => {
+                                            disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -314,14 +415,37 @@ impl RadarSubsystem {
                     prev_state = current_state;
                 }
 
-                thread::sleep(poll_interval);
+                if disconnected {
+                    break;
+                }
+
+                // Interruptible wait that wakes immediately on stop()/Drop
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + effective_interval;
+                while !*stopped {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (guard, timeout_res) = cvar
+                        .wait_timeout(stopped, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
+                if *stopped {
+                    break;
+                }
             }
         });
 
         Ok((
             rx,
             WatchHandle {
-                stop_signal,
+                stop_state,
                 thread_handle: Some(thread_handle),
             },
         ))

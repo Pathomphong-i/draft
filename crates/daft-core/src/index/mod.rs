@@ -153,6 +153,15 @@ impl Index {
 
         let entry_count = u32::from_be_bytes(data[8..12].try_into().unwrap()) as usize;
 
+        // Bound allocation against forged entry counts
+        let max_possible = content_len.saturating_sub(12) / (FIXED_ENTRY_SIZE + 2);
+        if entry_count > max_possible {
+            return Err(IndexError::Corrupt(format!(
+                "declared entry count {} exceeds maximum possible {} for {} content bytes",
+                entry_count, max_possible, content_len
+            )));
+        }
+
         // 3. Parse Entries
         let mut entries = Vec::with_capacity(entry_count);
         let mut offset = 12;
@@ -248,6 +257,13 @@ impl Index {
             });
 
             offset += entry_len;
+        }
+
+        if offset != content_len {
+            return Err(IndexError::Corrupt(format!(
+                "trailing bytes in index: parsed {} bytes, content length is {}",
+                offset, content_len
+            )));
         }
 
         // Sort entries to maintain the invariant

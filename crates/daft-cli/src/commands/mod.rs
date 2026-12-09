@@ -99,9 +99,13 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::Entangle(args) => layer2::sync::execute_entangle(args),
         Commands::Cronos(args) => layer2::sync::execute_cronos(args),
         Commands::Agent(args) => layer2::agent::execute(args, cli.json),
-        Commands::Heartbeat(args) => {
-            layer2::agent::execute_heartbeat(args.args.first().map(|s| s.as_str()), cli.json)
-        }
+        Commands::Heartbeat(args) => layer2::agent::execute_heartbeat(
+            args.args
+                .iter()
+                .find(|s| !s.starts_with('-'))
+                .map(|s| s.as_str()),
+            cli.json,
+        ),
         Commands::Timeline(args) => layer2::timeline::execute(args, cli.json),
         Commands::Remote(args) => layer2::remote::execute_remote(args),
         Commands::Fetch(args) => layer2::remote::execute_fetch(args),

@@ -26,7 +26,7 @@ impl Repository {
 
         let is_dot_dft = dft_dir_buf
             .file_name()
-            .map(|n| n == ".dft")
+            .map(|n| n == ".dft" || n == ".draft")
             .unwrap_or(false);
         let workdir = if is_dot_dft {
             dft_dir_buf.parent().map(|p| p.to_path_buf())
@@ -35,7 +35,7 @@ impl Repository {
         };
 
         let objects_dir = dft_dir_buf.join("objects");
-        let cas = Arc::new(ObjectStore::init(&objects_dir)?);
+        let cas = Arc::new(ObjectStore::open_readonly(&objects_dir));
 
         Ok(Self {
             workdir,
@@ -50,6 +50,14 @@ impl Repository {
         let canonical = start_path
             .canonicalize()
             .map_err(|_| RepoError::NotARepository(start_path.to_path_buf()))?;
+
+        #[cfg(unix)]
+        let start_dev = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&canonical)
+                .map(|m| m.dev())
+                .map_err(|_| RepoError::NotARepository(start_path.to_path_buf()))?
+        };
 
         // 0. Check if start_path is inside a dimension workspace:
         //    <root>/.dft/dimensions/<dim_name>/workspace/...
@@ -75,7 +83,9 @@ impl Repository {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().to_string())
                                         .unwrap_or_default();
-                                    let cas = Arc::new(ObjectStore::init(dft_dir.join("objects"))?);
+                                    let cas = Arc::new(ObjectStore::open_readonly(
+                                        dft_dir.join("objects"),
+                                    ));
                                     return Ok(Self {
                                         workdir: Some(check_dim.to_path_buf()),
                                         dft_dir: dft_dir.to_path_buf(),
@@ -111,9 +121,18 @@ impl Repository {
                 return Self::open(current);
             }
 
-            // 3. Ascend to parent directory
+            // 3. Ascend to parent directory without crossing filesystem mount boundaries
             match current.parent() {
                 Some(parent) if parent != current => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if let Ok(meta) = std::fs::metadata(parent) {
+                            if meta.dev() != start_dev {
+                                return Err(RepoError::NotARepository(start_path.to_path_buf()));
+                            }
+                        }
+                    }
                     current = parent;
                 }
                 _ => return Err(RepoError::NotARepository(start_path.to_path_buf())),

@@ -240,7 +240,12 @@ pub fn execute(args: AgentArgs, json: bool) -> Result<(), CliError> {
         }
 
         "heartbeat" => {
-            let agent = args.args.get(1).map(|s| s.as_str());
+            let agent = args
+                .args
+                .iter()
+                .skip(1)
+                .find(|s| !s.starts_with('-'))
+                .map(|s| s.as_str());
             execute_heartbeat(agent, json)?;
         }
 

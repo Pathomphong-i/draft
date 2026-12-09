@@ -38,7 +38,9 @@ pub fn get_log(
     } else {
         match crate::refs::peel_reference(repo.dft_dir(), "HEAD") {
             Ok(oid) => (oid, None),
-            Err(_) => return Ok(Vec::new()), // Empty repo / unborn branch
+            Err(crate::error::RefError::UnbornBranch(_))
+            | Err(crate::error::RefError::RefNotFound(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(DaftError::Ref(e)),
         }
     };
 

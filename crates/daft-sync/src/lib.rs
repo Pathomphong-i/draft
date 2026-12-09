@@ -3,6 +3,7 @@
 pub mod cronos;
 pub mod entangle;
 pub mod error;
+pub(crate) mod io_util;
 
 pub use cronos::{
     ConflictLogger, ConflictRecord, CronosConfig, CronosDaemon, CronosStatus, DaemonInfo,

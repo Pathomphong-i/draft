@@ -13,7 +13,8 @@ pub mod worktree;
 
 pub use cow::{detect_best_strategy, CowEngine, CowStrategy};
 pub use dimension::{
-    Dimension, DimensionError, DimensionInfo, DimensionListItem, DimensionMetadata, DimensionStatus,
+    validate_dimension_name, Dimension, DimensionError, DimensionInfo, DimensionListItem,
+    DimensionMetadata, DimensionStatus,
 };
 pub use lock::{DimensionLockError, DimensionLockGuard, LockInfo};
 pub use manager::DimensionManager;

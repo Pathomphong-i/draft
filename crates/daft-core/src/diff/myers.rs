@@ -1,4 +1,10 @@
-//! Myers O(ND) difference algorithm implementation.
+//! Linear-space Myers O(ND) divide-and-conquer difference algorithm.
+//!
+//! Uses strictly O(N + M) memory (bounded working vectors) and falls back to linear
+//! delete+insert when edit distance exceeds `MAX_D` to prevent OOM or pathological
+//! latency on massive completely divergent files.
+
+const MAX_D: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditOpKind {
@@ -15,9 +21,8 @@ pub struct EditOp<'a> {
     pub new_line: Option<usize>, // 1-based index in new file
 }
 
-/// Splits text into lines while preserving trailing newline information if desired,
-/// or splits into lines. Standard unified diff operates on lines.
-fn split_lines(text: &str) -> Vec<&str> {
+/// Splits text into lines while preserving exact line terminators (`\n`, `\r\n`, or none).
+pub(crate) fn split_lines(text: &str) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -35,7 +40,7 @@ fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// Computes the Myers diff between two text strings line by line.
+/// Computes the Myers diff between two text strings line by line using O(N + M) memory.
 pub fn myers_diff<'a>(old_text: &'a str, new_text: &'a str) -> Vec<EditOp<'a>> {
     let a = split_lines(old_text);
     let b = split_lines(new_text);
@@ -72,65 +77,19 @@ pub fn myers_diff<'a>(old_text: &'a str, new_text: &'a str) -> Vec<EditOp<'a>> {
             .collect();
     }
 
-    // Common prefix trimming
-    let mut prefix_len = 0;
-    while prefix_len < n && prefix_len < m && a[prefix_len] == b[prefix_len] {
-        prefix_len += 1;
-    }
+    let mut raw_ops: Vec<RawOp<'a>> = Vec::with_capacity(n + m);
+    let buf_size = 2 * (n + m).div_ceil(2).min(MAX_D) + 3;
+    let mut vf = vec![-1isize; buf_size];
+    let mut vb = vec![-1isize; buf_size];
 
-    // Common suffix trimming
-    let mut suffix_len = 0;
-    while suffix_len < (n - prefix_len)
-        && suffix_len < (m - prefix_len)
-        && a[n - 1 - suffix_len] == b[m - 1 - suffix_len]
-    {
-        suffix_len += 1;
-    }
+    myers_conquer(&a, &b, &mut vf, &mut vb, &mut raw_ops);
 
-    let a_mid = &a[prefix_len..n - suffix_len];
-    let b_mid = &b[prefix_len..m - suffix_len];
-    let mid_n = a_mid.len();
-    let mid_m = b_mid.len();
-
-    let mut mid_ops = if mid_n == 0 && mid_m == 0 {
-        Vec::new()
-    } else if mid_n == 0 {
-        b_mid
-            .iter()
-            .map(|&line| RawOp {
-                kind: EditOpKind::Insert,
-                text: line,
-            })
-            .collect()
-    } else if mid_m == 0 {
-        a_mid
-            .iter()
-            .map(|&line| RawOp {
-                kind: EditOpKind::Delete,
-                text: line,
-            })
-            .collect()
-    } else {
-        compute_myers_ses(a_mid, b_mid)
-    };
-
-    // Construct full EditOp sequence
-    let mut result = Vec::with_capacity(n + m);
+    // Assign 1-based line numbers
+    let mut result = Vec::with_capacity(raw_ops.len());
     let mut old_idx = 1;
     let mut new_idx = 1;
 
-    for &line in &a[..prefix_len] {
-        result.push(EditOp {
-            kind: EditOpKind::Equal,
-            text: line,
-            old_line: Some(old_idx),
-            new_line: Some(new_idx),
-        });
-        old_idx += 1;
-        new_idx += 1;
-    }
-
-    for op in mid_ops.drain(..) {
+    for op in raw_ops {
         match op.kind {
             EditOpKind::Equal => {
                 result.push(EditOp {
@@ -163,17 +122,6 @@ pub fn myers_diff<'a>(old_text: &'a str, new_text: &'a str) -> Vec<EditOp<'a>> {
         }
     }
 
-    for &line in &a[n - suffix_len..] {
-        result.push(EditOp {
-            kind: EditOpKind::Equal,
-            text: line,
-            old_line: Some(old_idx),
-            new_line: Some(new_idx),
-        });
-        old_idx += 1;
-        new_idx += 1;
-    }
-
     result
 }
 
@@ -182,117 +130,237 @@ struct RawOp<'a> {
     text: &'a str,
 }
 
-fn compute_myers_ses<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<RawOp<'a>> {
+fn emit_linear_replace<'a>(a: &[&'a str], b: &[&'a str], out: &mut Vec<RawOp<'a>>) {
+    for &line in a {
+        out.push(RawOp {
+            kind: EditOpKind::Delete,
+            text: line,
+        });
+    }
+    for &line in b {
+        out.push(RawOp {
+            kind: EditOpKind::Insert,
+            text: line,
+        });
+    }
+}
+
+/// Linear-space Myers divide-and-conquer recursion.
+fn myers_conquer<'a>(
+    a: &[&'a str],
+    b: &[&'a str],
+    vf: &mut [isize],
+    vb: &mut [isize],
+    out: &mut Vec<RawOp<'a>>,
+) {
     let n = a.len();
     let m = b.len();
-    let max = n + m;
-    let offset = max as isize;
-    let mut v = vec![0isize; 2 * max + 1];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
 
-    for d in 0..=max {
-        trace.push(v.clone());
-        let mut k = -(d as isize);
-        while k <= d as isize {
+    // Trim common prefix
+    let mut prefix = 0;
+    while prefix < n && prefix < m && a[prefix] == b[prefix] {
+        out.push(RawOp {
+            kind: EditOpKind::Equal,
+            text: a[prefix],
+        });
+        prefix += 1;
+    }
+
+    // Trim common suffix
+    let mut suffix = 0;
+    while suffix < (n - prefix) && suffix < (m - prefix) && a[n - 1 - suffix] == b[m - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..n - suffix];
+    let b_mid = &b[prefix..m - suffix];
+    let mid_n = a_mid.len();
+    let mid_m = b_mid.len();
+
+    if mid_n == 0 {
+        for &line in b_mid {
+            out.push(RawOp {
+                kind: EditOpKind::Insert,
+                text: line,
+            });
+        }
+    } else if mid_m == 0 {
+        for &line in a_mid {
+            out.push(RawOp {
+                kind: EditOpKind::Delete,
+                text: line,
+            });
+        }
+    } else if mid_n == 1 && mid_m == 1 {
+        // After prefix/suffix trim, a_mid[0] != b_mid[0]
+        emit_linear_replace(a_mid, b_mid, out);
+    } else if let Some((x_s, y_s, x_e, y_e)) = find_middle_snake(a_mid, b_mid, vf, vb) {
+        if (x_s == 0 && y_s == 0 && x_e == 0 && y_e == 0)
+            || (x_s == mid_n && y_s == mid_m && x_e == mid_n && y_e == mid_m)
+        {
+            emit_linear_replace(a_mid, b_mid, out);
+        } else {
+            myers_conquer(&a_mid[..x_s], &b_mid[..y_s], vf, vb, out);
+            for &line in &a_mid[x_s..x_e] {
+                out.push(RawOp {
+                    kind: EditOpKind::Equal,
+                    text: line,
+                });
+            }
+            myers_conquer(&a_mid[x_e..], &b_mid[y_e..], vf, vb, out);
+        }
+    } else {
+        // Edit distance exceeded MAX_D: fall back to linear delete + insert
+        emit_linear_replace(a_mid, b_mid, out);
+    }
+
+    // Emit trimmed common suffix
+    for &line in &a[n - suffix..] {
+        out.push(RawOp {
+            kind: EditOpKind::Equal,
+            text: line,
+        });
+    }
+}
+
+/// Finds the middle snake `(x_start, y_start, x_end, y_end)` in O(min(N+M, MAX_D)) space.
+/// Returns `None` if the minimal edit distance exceeds `2 * MAX_D`.
+fn find_middle_snake(
+    a: &[&str],
+    b: &[&str],
+    vf: &mut [isize],
+    vb: &mut [isize],
+) -> Option<(usize, usize, usize, usize)> {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let delta = n - m;
+    let odd = (delta & 1) != 0;
+    let max_d = (((n + m + 1) / 2) as usize).min(MAX_D);
+    let offset = max_d as isize + 1;
+    let slice_len = 2 * max_d + 3;
+
+    vf[..slice_len].fill(-1);
+    vb[..slice_len].fill(-1);
+
+    for d in 0..=max_d {
+        let d_i = d as isize;
+
+        // Forward pass
+        let mut k = -d_i;
+        while k <= d_i {
             let k_idx = (k + offset) as usize;
-            let mut x = if k == -(d as isize)
-                || (k != d as isize && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize])
-            {
-                v[(k + 1 + offset) as usize]
+            let (x_start, y_start) = if d == 0 {
+                (0isize, 0isize)
             } else {
-                v[(k - 1 + offset) as usize] + 1
+                let down = k == -d_i || (k != d_i && vf[k_idx - 1] < vf[k_idx + 1]);
+                let x_s = if down {
+                    let prev = vf[k_idx + 1];
+                    if prev < 0 {
+                        vf[k_idx] = -1;
+                        k += 2;
+                        continue;
+                    }
+                    prev
+                } else {
+                    let prev = vf[k_idx - 1];
+                    if prev < 0 {
+                        vf[k_idx] = -1;
+                        k += 2;
+                        continue;
+                    }
+                    prev + 1
+                };
+                let y_s = x_s - k;
+                if x_s > n || y_s < 0 || y_s > m {
+                    vf[k_idx] = -1;
+                    k += 2;
+                    continue;
+                }
+                (x_s, y_s)
             };
-            let mut y = x - k;
 
-            while x < n as isize && y < m as isize && a[x as usize] == b[y as usize] {
+            let mut x = x_start;
+            let mut y = y_start;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
                 x += 1;
                 y += 1;
             }
+            vf[k_idx] = x;
 
-            v[k_idx] = x;
-
-            if x >= n as isize && y >= m as isize {
-                // Backtrack to find edits
-                return backtrack(a, b, &trace, d, x, y, offset);
+            if odd && d > 0 {
+                let c = delta - k;
+                if c > -d_i && c < d_i {
+                    let rx = vb[(c + offset) as usize];
+                    if rx >= 0 && x + rx >= n {
+                        return Some((x_start as usize, y_start as usize, x as usize, y as usize));
+                    }
+                }
             }
 
             k += 2;
         }
-    }
 
-    Vec::new()
-}
+        // Reverse pass (rx = n - x_rev, ry = m - y_rev, c = rx - ry = delta - k)
+        let mut c = -d_i;
+        while c <= d_i {
+            let c_idx = (c + offset) as usize;
+            let (rx_start, ry_start) = if d == 0 {
+                (0isize, 0isize)
+            } else {
+                let down = c == -d_i || (c != d_i && vb[c_idx - 1] < vb[c_idx + 1]);
+                let rx_s = if down {
+                    let prev = vb[c_idx + 1];
+                    if prev < 0 {
+                        vb[c_idx] = -1;
+                        c += 2;
+                        continue;
+                    }
+                    prev
+                } else {
+                    let prev = vb[c_idx - 1];
+                    if prev < 0 {
+                        vb[c_idx] = -1;
+                        c += 2;
+                        continue;
+                    }
+                    prev + 1
+                };
+                let ry_s = rx_s - c;
+                if rx_s > n || ry_s < 0 || ry_s > m {
+                    vb[c_idx] = -1;
+                    c += 2;
+                    continue;
+                }
+                (rx_s, ry_s)
+            };
 
-fn backtrack<'a>(
-    a: &[&'a str],
-    b: &[&'a str],
-    trace: &[Vec<isize>],
-    d: usize,
-    mut x: isize,
-    mut y: isize,
-    offset: isize,
-) -> Vec<RawOp<'a>> {
-    let mut ops = Vec::new();
+            let mut rx = rx_start;
+            let mut ry = ry_start;
+            while rx < n && ry < m && a[(n - 1 - rx) as usize] == b[(m - 1 - ry) as usize] {
+                rx += 1;
+                ry += 1;
+            }
+            vb[c_idx] = rx;
 
-    for step in (1..=d).rev() {
-        let v = &trace[step];
-        let k = x - y;
-        let prev_k = if k == -(step as isize)
-            || (k != step as isize && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize])
-        {
-            k + 1
-        } else {
-            k - 1
-        };
+            if !odd && d > 0 {
+                let k_fwd = delta - c;
+                if k_fwd >= -d_i && k_fwd <= d_i {
+                    let x_fwd = vf[(k_fwd + offset) as usize];
+                    if x_fwd >= 0 && x_fwd + rx >= n {
+                        let u = n - rx;
+                        let v = m - ry;
+                        let x_end = n - rx_start;
+                        let y_end = m - ry_start;
+                        return Some((u as usize, v as usize, x_end as usize, y_end as usize));
+                    }
+                }
+            }
 
-        let prev_x = v[(prev_k + offset) as usize];
-        let prev_y = prev_x - prev_k;
-
-        let (snake_start_x, snake_start_y) = if prev_k == k + 1 {
-            (prev_x, prev_y + 1)
-        } else {
-            (prev_x + 1, prev_y)
-        };
-
-        // Equal snake backward along diagonal k
-        while x > snake_start_x && y > snake_start_y {
-            x -= 1;
-            y -= 1;
-            ops.push(RawOp {
-                kind: EditOpKind::Equal,
-                text: a[x as usize],
-            });
-        }
-
-        if prev_k == k + 1 {
-            // Insert from b
-            y -= 1;
-            ops.push(RawOp {
-                kind: EditOpKind::Insert,
-                text: b[y as usize],
-            });
-        } else {
-            // Delete from a
-            x -= 1;
-            ops.push(RawOp {
-                kind: EditOpKind::Delete,
-                text: a[x as usize],
-            });
+            c += 2;
         }
     }
 
-    // Remaining snake from (0, 0)
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
-        ops.push(RawOp {
-            kind: EditOpKind::Equal,
-            text: a[x as usize],
-        });
-    }
-
-    ops.reverse();
-    ops
+    None
 }
 
 #[cfg(test)]

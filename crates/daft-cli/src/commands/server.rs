@@ -8,8 +8,9 @@
 
 use crate::cli::ServerArgs;
 use crate::commands::http_wire::{
-    base64_decode, read_http_request, FetchPackRequest, FetchPackResponse, HasObjectsRequest,
-    HasObjectsResponse, HttpRequest, PushPackRequest, PushPackResponse, WireObject,
+    base64_decode, parse_http_url, read_http_request, sanitize_url_for_display, FetchPackRequest,
+    FetchPackResponse, HasObjectsRequest, HasObjectsResponse, HttpRequest, PushPackRequest,
+    PushPackResponse, WireObject,
 };
 use crate::commands::layer2::timeline::{
     graph::{
@@ -34,11 +35,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_SESSIONS_PER_USER: usize = 10;
+const MAX_TOTAL_SESSIONS: usize = 10_000;
+const MAX_MIGRATE_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_MIGRATE_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_README_BYTES: usize = 2 * 1024 * 1024;
+const PBKDF2_ITERATIONS: u32 = 100_000;
+const PBKDF2_PREFIX: &str = "pbkdf2-sha256:100000:";
 
 const LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
   <defs>
@@ -231,7 +241,10 @@ impl ServerState {
 
         if users.is_empty() {
             let admin_user = env::var("DFT_ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
-            let admin_pass = env::var("DFT_ADMIN_PASS").unwrap_or_else(|_| "draft123".to_string());
+            let (admin_pass, generated_pass) = match env::var("DFT_ADMIN_PASS") {
+                Ok(p) if !p.is_empty() => (p, false),
+                _ => (generate_token_hex(12), true),
+            };
             let admin_name =
                 env::var("DFT_ADMIN_NAME").unwrap_or_else(|_| "Draft Admin".to_string());
             let admin_email =
@@ -250,6 +263,14 @@ impl ServerState {
                 tokens: Vec::new(),
             });
             write_json_atomic(&data_dir.join("users.json"), &users)?;
+            if generated_pass {
+                eprintln!("============================================================");
+                eprintln!("Initial Draft Server admin account created:");
+                eprintln!("  Username: {}", admin_user);
+                eprintln!("  Password: {}", admin_pass);
+                eprintln!("  (Printed once on bootstrap — save or change immediately!)");
+                eprintln!("============================================================");
+            }
         }
 
         if orgs.is_empty() {
@@ -289,23 +310,51 @@ impl ServerState {
             .join(format!("{}.dft", sanitize_slug(clean_repo)))
     }
 
+    fn lock_repo_write(&self) -> RwLockWriteGuard<'_, ()> {
+        self.repo_lock.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn base_url_for(&self, req: &HttpRequest) -> String {
         if let Some(ref pub_url) = self.public_url {
             return pub_url.trim_end_matches('/').to_string();
         }
-        if let Some(host) = req
-            .headers
-            .get("x-forwarded-host")
-            .or_else(|| req.headers.get("host"))
-        {
-            let proto = req
-                .headers
-                .get("x-forwarded-proto")
-                .map(|s| s.as_str())
-                .unwrap_or("http");
-            return format!("{}://{}", proto, host);
+        let trust_proxy = env::var("DFT_TRUST_PROXY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let raw_host = if trust_proxy {
+            req.headers
+                .get("x-forwarded-host")
+                .and_then(|h| h.split(',').next())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| req.headers.get("host").map(|s| s.trim()))
+        } else {
+            req.headers.get("host").map(|s| s.trim())
+        };
+        if let Some(host) = raw_host {
+            if is_valid_http_host(host) {
+                let raw_proto = if trust_proxy {
+                    req.headers
+                        .get("x-forwarded-proto")
+                        .and_then(|p| p.split(',').next())
+                        .map(|s| s.trim())
+                        .unwrap_or("http")
+                } else {
+                    "http"
+                };
+                let proto = if raw_proto.eq_ignore_ascii_case("https") {
+                    "https"
+                } else {
+                    "http"
+                };
+                return format!("{}://{}", proto, host);
+            }
         }
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn is_https_request(&self, req: &HttpRequest) -> bool {
+        self.base_url_for(req).starts_with("https://")
     }
 
     pub fn record_activity(&self, ev: ActivityEvent) {
@@ -332,7 +381,10 @@ impl ServerState {
                     let thash = sha256_hex(tok.as_bytes());
                     if let Ok(users) = self.users.read() {
                         for u in users.iter() {
-                            if u.tokens.iter().any(|t| t.token_hash == thash) {
+                            if u.tokens
+                                .iter()
+                                .any(|t| ct_eq(t.token_hash.as_bytes(), thash.as_bytes()))
+                            {
                                 return Some(u.clone());
                             }
                         }
@@ -349,21 +401,34 @@ impl ServerState {
                             if let Ok(users) = self.users.read() {
                                 if let Some(u) = users.iter().find(|u| {
                                     u.username.eq_ignore_ascii_case(user_part)
-                                        && u.tokens.iter().any(|t| t.token_hash == thash)
+                                        && u.tokens.iter().any(|t| {
+                                            ct_eq(t.token_hash.as_bytes(), thash.as_bytes())
+                                        })
                                 }) {
                                     return Some(u.clone());
                                 }
                             }
                         }
-                        if let Ok(users) = self.users.read() {
-                            if let Some(u) = users
+                        let matched = {
+                            let users = self.users.read().ok()?;
+                            users
                                 .iter()
                                 .find(|u| u.username.eq_ignore_ascii_case(user_part))
-                            {
-                                if hash_password(pass_part, &u.salt) == u.password_hash {
-                                    return Some(u.clone());
-                                }
+                                .and_then(|u| {
+                                    let (ok, needs_rehash) =
+                                        verify_password(pass_part, &u.salt, &u.password_hash);
+                                    if ok {
+                                        Some((u.clone(), needs_rehash))
+                                    } else {
+                                        None
+                                    }
+                                })
+                        };
+                        if let Some((mut u, needs_rehash)) = matched {
+                            if needs_rehash {
+                                self.upgrade_user_password_hash(pass_part, &mut u);
                             }
+                            return Some(u);
                         }
                     }
                 }
@@ -380,32 +445,59 @@ impl ServerState {
         None
     }
 
+    fn upgrade_user_password_hash(&self, plaintext: &str, record_out: &mut UserRecord) {
+        let new_salt = generate_token_hex(16);
+        let new_hash = hash_password(plaintext, &new_salt);
+        if let Ok(mut users) = self.users.write() {
+            if let Some(u) = users
+                .iter_mut()
+                .find(|u| u.username.eq_ignore_ascii_case(&record_out.username))
+            {
+                u.salt = new_salt.clone();
+                u.password_hash = new_hash.clone();
+                if write_json_atomic(&self.data_dir.join("users.json"), &*users).is_ok() {
+                    record_out.salt = new_salt;
+                    record_out.password_hash = new_hash;
+                }
+            }
+        }
+    }
+
     fn lookup_session(&self, tok: &str, now: i64) -> Option<UserRecord> {
         let username = {
             let sessions = self.sessions.read().ok()?;
-            sessions
-                .iter()
-                .find(|s| s.token == tok && s.expires_at > now)
-                .map(|s| s.username.clone())?
+            let mut found = None;
+            for s in sessions.iter() {
+                if s.expires_at > now && ct_eq(s.token.as_bytes(), tok.as_bytes()) {
+                    found = Some(s.username.clone());
+                }
+            }
+            found?
         };
         let users = self.users.read().ok()?;
         users.iter().find(|u| u.username == username).cloned()
     }
+}
 
-    pub fn owner_exists(&self, owner: &str) -> bool {
-        let slug = sanitize_slug(owner);
-        if let Ok(users) = self.users.read() {
-            if users.iter().any(|u| sanitize_slug(&u.username) == slug) {
-                return true;
-            }
-        }
-        if let Ok(orgs) = self.orgs.read() {
-            if orgs.iter().any(|o| sanitize_slug(&o.name) == slug) {
-                return true;
-            }
-        }
-        false
+struct ConnPermit(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
     }
+}
+
+fn acquire_conn_permit(sem: &Arc<(Mutex<usize>, Condvar)>) -> ConnPermit {
+    let (lock, cvar) = &**sem;
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *active >= MAX_CONCURRENT_CONNS {
+        active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    *active += 1;
+    ConnPermit(Arc::clone(sem))
 }
 
 pub fn execute(args: ServerArgs) -> Result<(), CliError> {
@@ -437,16 +529,27 @@ pub fn execute(args: ServerArgs) -> Result<(), CliError> {
     println!("Version:          v{}", env!("CARGO_PKG_VERSION"));
     println!("============================================================");
 
+    let conn_sem = Arc::new((Mutex::new(0usize), Condvar::new()));
+
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                let permit = acquire_conn_permit(&conn_sem);
                 let st = Arc::clone(&state);
-                std::thread::spawn(move || {
-                    handle_client(stream, st);
-                });
+                if let Err(e) = std::thread::Builder::new()
+                    .name("dft-http-worker".to_string())
+                    .spawn(move || {
+                        let _permit = permit;
+                        handle_client(stream, st);
+                    })
+                {
+                    eprintln!("Worker spawn error: {}", e);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
             Err(e) => {
                 eprintln!("Accept error: {}", e);
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -639,7 +742,12 @@ fn handle_wire_protocol(
     repo_name: &str,
     action: &str,
 ) {
-    let repo_dir = state.repo_dir(owner, repo_name);
+    let clean_owner = sanitize_slug(owner);
+    let clean_repo = sanitize_slug(repo_name.trim_end_matches(".dft").trim_end_matches(".git"));
+    if clean_owner.is_empty() || clean_repo.is_empty() {
+        return send_json_error(stream, 400, "Invalid repository owner or name");
+    }
+    let repo_dir = state.repo_dir(&clean_owner, &clean_repo);
     let user = state.authenticate(req);
 
     match (req.method.as_str(), action) {
@@ -656,6 +764,15 @@ fn handle_wire_protocol(
                         missing: payload.oids,
                     },
                     None,
+                );
+            }
+            let meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
+            if meta.private && !can_access_private(&meta, user.as_ref(), state) {
+                let status = if user.is_none() { 401 } else { 403 };
+                return send_json_error(
+                    stream,
+                    status,
+                    "Authentication required for private repository",
                 );
             }
             let repo = match Repository::open(&repo_dir) {
@@ -680,15 +797,16 @@ fn handle_wire_protocol(
                     404,
                     &format!(
                         "Repository '{}/{}' does not exist on this Draft server",
-                        owner, repo_name
+                        clean_owner, clean_repo
                     ),
                 );
             }
-            let meta = load_repo_meta(&repo_dir, owner, repo_name);
+            let meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
             if meta.private && !can_access_private(&meta, user.as_ref(), state) {
+                let status = if user.is_none() { 401 } else { 403 };
                 return send_json_error(
                     stream,
-                    401,
+                    status,
                     "Authentication required for private repository",
                 );
             }
@@ -743,54 +861,65 @@ fn handle_wire_protocol(
             );
         }
         ("POST", "push-pack") => {
+            let Some(cur_user) = user.as_ref() else {
+                return send_json_error(stream, 401, "Authentication required to push");
+            };
+            if !can_manage_owner(&clean_owner, cur_user, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: only the owner, organization members, or an admin may push to this repository",
+                );
+            }
+
             let payload: PushPackRequest = match req.json() {
                 Ok(p) => p,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
 
-            let _guard = state.repo_lock.write().ok();
-
-            // Auto-initialize bare repository on push if it does not exist yet
-            let is_new_repo = !repo_dir.join("HEAD").exists();
-            if is_new_repo {
-                let default_br = if payload.branch.is_empty() {
-                    "main".to_string()
-                } else {
-                    payload.branch.clone()
-                };
-                if let Err(e) = create_bare_repository(
-                    state,
-                    owner,
-                    repo_name,
-                    "Auto-created via dft push",
-                    false,
-                    &default_br,
-                    false,
-                    Vec::new(),
-                    user.as_ref()
-                        .map(|u| u.username.as_str())
-                        .or(payload.pusher.as_deref())
-                        .unwrap_or(owner),
-                ) {
-                    return send_json_error(stream, 500, &e);
+            if !payload.branch.is_empty() {
+                if let Err(e) = validate_server_ref_name(&payload.branch) {
+                    return send_json_error(stream, 400, &format!("Invalid branch name: {}", e));
                 }
             }
-
-            let mut meta = load_repo_meta(&repo_dir, owner, repo_name);
-            if meta.private && !can_access_private(&meta, user.as_ref(), state) {
+            if !payload.commit_id.is_empty()
+                && ObjectId::from_hex(payload.commit_id.trim()).is_err()
+            {
                 return send_json_error(
                     stream,
-                    401,
-                    "Authentication required to push to private repository",
+                    400,
+                    "Invalid commit_id: expected 64-character ASCII hex SHA-256",
                 );
             }
 
-            let repo = match Repository::open(&repo_dir) {
-                Ok(r) => r,
-                Err(e) => return send_json_error(stream, 500, &e.to_string()),
-            };
+            let mut ref_map = payload.refs.clone();
+            if ref_map.is_empty() && !payload.branch.is_empty() && !payload.commit_id.is_empty() {
+                ref_map.insert(
+                    format!("refs/heads/{}", payload.branch),
+                    payload.commit_id.clone(),
+                );
+            }
 
-            let mut received = 0usize;
+            for (ref_name, commit_hex) in &ref_map {
+                if let Err(e) = validate_full_ref_name(ref_name) {
+                    return send_json_error(
+                        stream,
+                        400,
+                        &format!("Invalid ref '{}': {}", ref_name, e),
+                    );
+                }
+                if ObjectId::from_hex(commit_hex.trim()).is_err() {
+                    return send_json_error(
+                        stream,
+                        400,
+                        &format!("Invalid commit OID for ref '{}'", ref_name),
+                    );
+                }
+            }
+
+            // Decode and SHA-256 verify all incoming objects BEFORE locking or mutating CAS
+            let mut decoded_objects: Vec<(ObjectId, RawObject)> =
+                Vec::with_capacity(payload.objects.len());
             for obj in &payload.objects {
                 let bytes = match hex::decode(&obj.data_hex) {
                     Ok(b) => b,
@@ -807,69 +936,91 @@ fn handle_wire_protocol(
                     Err(e) => return send_json_error(stream, 400, &e.to_string()),
                 };
                 let raw = RawObject::new(obj_type, bytes);
-                if raw.compute_id().to_hex() != obj.oid {
+                let computed = raw.compute_id();
+                if computed.to_hex() != obj.oid {
                     return send_json_error(
                         stream,
                         400,
                         &format!("SHA-256 verification failed for object {}", obj.oid),
                     );
                 }
-                if let Err(e) = repo.cas().write_raw(&raw) {
-                    return send_json_error(stream, 500, &format!("CAS write error: {}", e));
+                decoded_objects.push((computed, raw));
+            }
+
+            let _guard = state.lock_repo_write();
+
+            // Re-check owner authorization against persisted repo_meta if repo already exists
+            let is_new_repo = !repo_dir.join("HEAD").exists();
+            if !is_new_repo {
+                let existing_meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
+                if !can_write_repo(&existing_meta, cur_user, state) {
+                    return send_json_error(
+                        stream,
+                        403,
+                        "Forbidden: insufficient permissions to push to this repository",
+                    );
                 }
-                received += 1;
-            }
 
-            let mut updated_refs = Vec::new();
-            let mut ref_map = payload.refs.clone();
-            if ref_map.is_empty() && !payload.branch.is_empty() && !payload.commit_id.is_empty() {
-                ref_map.insert(
-                    format!("refs/heads/{}", payload.branch),
-                    payload.commit_id.clone(),
-                );
-            }
+                // Enforce server-side Hard Boundary Fences BEFORE writing ANY CAS objects
+                let existing_repo = match Repository::open(&repo_dir) {
+                    Ok(r) => r,
+                    Err(e) => return send_json_error(stream, 500, &e.to_string()),
+                };
+                let overlay: HashMap<ObjectId, &RawObject> = decoded_objects
+                    .iter()
+                    .map(|(oid, raw)| (*oid, raw))
+                    .collect();
 
-            // Enforce server-side Hard Boundary Fences before updating refs
-            for (ref_name, commit_hex) in &ref_map {
-                let short_dim = ref_name
-                    .strip_prefix("refs/dimensions/")
-                    .or_else(|| ref_name.strip_prefix("refs/heads/"))
-                    .unwrap_or(ref_name);
-                if let Ok(new_oid) = ObjectId::from_hex(commit_hex.trim()) {
-                    let old_oid = repo.refs().resolve(ref_name).ok();
-                    if let Ok(new_raw) = repo.cas().read_raw(&new_oid) {
-                        if let Ok(new_c) = Commit::deserialize(&new_raw.data) {
-                            let base_oid = old_oid.or_else(|| new_c.parents.first().copied());
-                            if let Some(b_oid) = base_oid {
-                                if let Ok(b_raw) = repo.cas().read_raw(&b_oid) {
-                                    if let Ok(b_c) = Commit::deserialize(&b_raw.data) {
-                                        let mut bf = BTreeMap::new();
-                                        let mut nf = BTreeMap::new();
-                                        let _ = flatten_tree(
-                                            repo.cas().as_ref(),
-                                            &b_c.tree,
-                                            "",
-                                            &mut bf,
-                                        );
-                                        let _ = flatten_tree(
-                                            repo.cas().as_ref(),
-                                            &new_c.tree,
-                                            "",
-                                            &mut nf,
-                                        );
-                                        for p in nf.keys().chain(bf.keys()) {
-                                            if bf.get(p).map(|x| x.1) != nf.get(p).map(|x| x.1) {
-                                                if let Some(owner_dim) =
-                                                    check_fence_violation(&repo_dir, p, short_dim)
+                for (ref_name, commit_hex) in &ref_map {
+                    let short_dim = ref_name
+                        .strip_prefix("refs/dimensions/")
+                        .or_else(|| ref_name.strip_prefix("refs/heads/"))
+                        .unwrap_or(ref_name);
+                    if let Ok(new_oid) = ObjectId::from_hex(commit_hex.trim()) {
+                        let old_oid = existing_repo.refs().resolve(ref_name).ok();
+                        if let Some(new_raw) =
+                            read_raw_with_overlay(existing_repo.cas().as_ref(), &overlay, &new_oid)
+                        {
+                            if let Ok(new_c) = Commit::deserialize(&new_raw.data) {
+                                let base_oid = old_oid.or_else(|| new_c.parents.first().copied());
+                                if let Some(b_oid) = base_oid {
+                                    if let Some(b_raw) = read_raw_with_overlay(
+                                        existing_repo.cas().as_ref(),
+                                        &overlay,
+                                        &b_oid,
+                                    ) {
+                                        if let Ok(b_c) = Commit::deserialize(&b_raw.data) {
+                                            let mut bf = BTreeMap::new();
+                                            let mut nf = BTreeMap::new();
+                                            flatten_tree_with_overlay(
+                                                existing_repo.cas().as_ref(),
+                                                &overlay,
+                                                &b_c.tree,
+                                                "",
+                                                &mut bf,
+                                            );
+                                            flatten_tree_with_overlay(
+                                                existing_repo.cas().as_ref(),
+                                                &overlay,
+                                                &new_c.tree,
+                                                "",
+                                                &mut nf,
+                                            );
+                                            for p in nf.keys().chain(bf.keys()) {
+                                                if bf.get(p).map(|x| x.1) != nf.get(p).map(|x| x.1)
                                                 {
-                                                    return send_json_error(
-                                                        stream,
-                                                        409,
-                                                        &format!(
-                                                            "FenceViolation: path '{}' modified on '{}' is protected by fence owned by '{}'",
-                                                            p, short_dim, owner_dim
-                                                        ),
-                                                    );
+                                                    if let Some(owner_dim) = check_fence_violation(
+                                                        &repo_dir, p, short_dim,
+                                                    ) {
+                                                        return send_json_error(
+                                                            stream,
+                                                            409,
+                                                            &format!(
+                                                                "FenceViolation: path '{}' modified on '{}' is protected by fence owned by '{}'",
+                                                                p, short_dim, owner_dim
+                                                            ),
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -881,76 +1032,158 @@ fn handle_wire_protocol(
                 }
             }
 
+            // Auto-initialize bare repository on push ONLY after auth, owner authz, & validation succeed
+            if is_new_repo {
+                let default_br = if payload.branch.is_empty() {
+                    "main".to_string()
+                } else {
+                    payload.branch.clone()
+                };
+                if let Err(e) = create_bare_repository(
+                    state,
+                    &clean_owner,
+                    &clean_repo,
+                    "Auto-created via dft push",
+                    false,
+                    &default_br,
+                    false,
+                    Vec::new(),
+                    &cur_user.username,
+                ) {
+                    return send_json_error(stream, 500, &e);
+                }
+            }
+
+            let mut meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
+            let repo = match Repository::open(&repo_dir) {
+                Ok(r) => r,
+                Err(e) => return send_json_error(stream, 500, &e.to_string()),
+            };
+
+            let mut received = 0usize;
+            for (_oid, raw) in &decoded_objects {
+                if let Err(e) = repo.cas().write_raw(raw) {
+                    return send_json_error(stream, 500, &format!("CAS write error: {}", e));
+                }
+                received += 1;
+            }
+
+            let mut updated_refs = Vec::new();
             for (ref_name, commit_hex) in &ref_map {
-                if !ref_name.starts_with("refs/") || ref_name.contains("..") {
-                    continue;
+                if let Err(e) = write_ref_atomic(&repo_dir, ref_name, commit_hex.trim()) {
+                    return send_json_error(
+                        stream,
+                        500,
+                        &format!("Failed updating ref '{}': {}", ref_name, e),
+                    );
                 }
-                let ref_file = repo_dir.join(ref_name);
-                if let Some(p) = ref_file.parent() {
-                    let _ = fs::create_dir_all(p);
-                }
-                let _ = fs::write(&ref_file, format!("{}\n", commit_hex.trim()));
                 updated_refs.push(ref_name.clone());
             }
 
             // Ensure HEAD points to a valid branch if default_branch doesn't exist yet
-            let default_ref_file = repo_dir.join("refs/heads").join(&meta.default_branch);
-            if !default_ref_file.exists() && !payload.branch.is_empty() {
-                let pushed_head = repo_dir.join("refs/heads").join(&payload.branch);
-                if pushed_head.exists() {
-                    meta.default_branch = payload.branch.clone();
-                    let _ = fs::write(
-                        repo_dir.join("HEAD"),
-                        format!("ref: refs/heads/{}\n", meta.default_branch),
-                    );
+            if let Ok(default_ref_file) =
+                resolve_safe_ref_path(&repo_dir, &format!("refs/heads/{}", meta.default_branch))
+            {
+                if !default_ref_file.exists() && !payload.branch.is_empty() {
+                    if let Ok(pushed_head) =
+                        resolve_safe_ref_path(&repo_dir, &format!("refs/heads/{}", payload.branch))
+                    {
+                        if pushed_head.exists() {
+                            meta.default_branch = payload.branch.clone();
+                            if let Err(e) = write_file_atomic(
+                                &repo_dir.join("HEAD"),
+                                format!("ref: refs/heads/{}\n", meta.default_branch).as_bytes(),
+                            ) {
+                                return send_json_error(stream, 500, &e.to_string());
+                            }
+                        }
+                    }
                 }
             }
 
-            // Sync territory & swarm agents
+            // Sync territory & swarm agents (NEVER allow push-pack to wipe server fences with [])
             if let Some(terr) = payload.territory {
                 let terr_dir = repo_dir.join("territory");
-                let _ = fs::create_dir_all(&terr_dir);
-                if let Some(claims) = terr.get("claims") {
-                    let _ = write_json_atomic(&terr_dir.join("claims.json"), claims);
+                if let Err(e) = fs::create_dir_all(&terr_dir) {
+                    return send_json_error(stream, 500, &e.to_string());
                 }
-                if let Some(fences) = terr.get("fences") {
-                    let _ = write_json_atomic(&terr_dir.join("fences.json"), fences);
+                if let Some(claims) = terr.get("claims") {
+                    if let Err(e) = write_json_atomic(&terr_dir.join("claims.json"), claims) {
+                        return send_json_error(stream, 500, &e.to_string());
+                    }
+                }
+                if let Some(incoming_fences) = terr.get("fences").and_then(|v| v.as_array()) {
+                    if !incoming_fences.is_empty() {
+                        let fences_path = terr_dir.join("fences.json");
+                        let mut existing: Vec<serde_json::Value> =
+                            read_json_file(&fences_path).unwrap_or_default();
+                        for f in incoming_fences {
+                            let fpath = f
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| f.as_str())
+                                .unwrap_or("");
+                            if !fpath.is_empty()
+                                && !existing.iter().any(|ex| {
+                                    ex.get("path")
+                                        .and_then(|v| v.as_str())
+                                        .or_else(|| ex.as_str())
+                                        == Some(fpath)
+                                })
+                            {
+                                existing.push(f.clone());
+                            }
+                        }
+                        if let Err(e) = write_json_atomic(&fences_path, &existing) {
+                            return send_json_error(stream, 500, &e.to_string());
+                        }
+                    }
                 }
             }
             if !payload.agents.is_empty() {
                 let agents_dir = repo_dir.join("agents");
-                let _ = fs::create_dir_all(&agents_dir);
+                if let Err(e) = fs::create_dir_all(&agents_dir) {
+                    return send_json_error(stream, 500, &e.to_string());
+                }
                 for a in &payload.agents {
                     if let Some(id) = a
                         .get("id")
                         .or_else(|| a.get("name"))
                         .and_then(|v| v.as_str())
                     {
-                        let _ = write_json_atomic(
-                            &agents_dir.join(format!("{}.json", sanitize_slug(id))),
-                            a,
-                        );
+                        let slug = sanitize_slug(id);
+                        if !slug.is_empty() {
+                            if let Err(e) =
+                                write_json_atomic(&agents_dir.join(format!("{}.json", slug)), a)
+                            {
+                                return send_json_error(stream, 500, &e.to_string());
+                            }
+                        }
                     }
                 }
             }
             if !payload.entanglements.is_empty() {
                 let ent_dir = repo_dir.join("entangle");
-                let _ = fs::create_dir_all(&ent_dir);
-                let _ = write_json_atomic(&ent_dir.join("rules.json"), &payload.entanglements);
+                if let Err(e) = fs::create_dir_all(&ent_dir) {
+                    return send_json_error(stream, 500, &e.to_string());
+                }
+                if let Err(e) =
+                    write_json_atomic(&ent_dir.join("rules.json"), &payload.entanglements)
+                {
+                    return send_json_error(stream, 500, &e.to_string());
+                }
             }
             if !payload.branch.is_empty() {
                 let _ = propagate_entanglements_from(&repo, &repo_dir, &payload.branch);
             }
 
             meta.updated_at = Utc::now().to_rfc3339();
-            let _ = save_repo_meta(&repo_dir, &meta);
+            if let Err(e) = save_repo_meta(&repo_dir, &meta) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
 
-            let actor = user
-                .as_ref()
-                .map(|u| u.username.clone())
-                .or(payload.pusher.clone())
-                .unwrap_or_else(|| "anonymous".to_string());
-            let short_sha = &payload.commit_id[..payload.commit_id.len().min(7)];
+            let actor = cur_user.username.clone();
+            let short_sha: String = payload.commit_id.chars().take(7).collect();
 
             state.record_activity(ActivityEvent {
                 id: generate_token_hex(8),
@@ -1065,17 +1298,21 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                     })
                     .cloned()
             };
-            let Some(u) = found else {
+            let Some(mut u) = found else {
                 return send_json_error(stream, 401, "Invalid username or password");
             };
-            if hash_password(&body.password, &u.salt) != u.password_hash {
+            let (ok, needs_rehash) = verify_password(&body.password, &u.salt, &u.password_hash);
+            if !ok {
                 return send_json_error(stream, 401, "Invalid username or password");
             }
-            let sess_tok = create_session(state, &u.username);
-            let cookie = format!(
-                "dft_session={}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax",
-                sess_tok
-            );
+            if needs_rehash {
+                state.upgrade_user_password_hash(&body.password, &mut u);
+            }
+            let sess_tok = match create_session(state, &u.username) {
+                Ok(t) => t,
+                Err(e) => return send_json_error(stream, 500, &e.to_string()),
+            };
+            let cookie = build_session_cookie(&sess_tok, 2_592_000, state.is_https_request(req));
             send_json(
                 stream,
                 200,
@@ -1102,11 +1339,8 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
             if uname.len() < 2 {
                 return send_json_error(stream, 400, "Username must be at least 2 characters");
             }
-            if body.password.len() < 4 {
-                return send_json_error(stream, 400, "Password must be at least 4 characters");
-            }
-            if state.owner_exists(&uname) {
-                return send_json_error(stream, 409, "Username or organization already exists");
+            if body.password.len() < 8 {
+                return send_json_error(stream, 400, "Password must be at least 8 characters");
             }
 
             let colors = [
@@ -1119,6 +1353,14 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                     Ok(u) => u,
                     Err(_) => return send_json_error(stream, 500, "Lock error"),
                 };
+                let org_conflict = state
+                    .orgs
+                    .read()
+                    .map(|orgs| orgs.iter().any(|o| sanitize_slug(&o.name) == uname))
+                    .unwrap_or(false);
+                if org_conflict || users.iter().any(|u| sanitize_slug(&u.username) == uname) {
+                    return send_json_error(stream, 409, "Username or organization already exists");
+                }
                 let color = colors[users.len() % colors.len()].to_string();
                 let u = UserRecord {
                     username: uname.clone(),
@@ -1138,14 +1380,17 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                     tokens: Vec::new(),
                 };
                 users.push(u.clone());
-                let _ = write_json_atomic(&state.data_dir.join("users.json"), &*users);
+                if let Err(e) = write_json_atomic(&state.data_dir.join("users.json"), &*users) {
+                    users.pop();
+                    return send_json_error(stream, 500, &e.to_string());
+                }
                 u
             };
-            let sess_tok = create_session(state, &uname);
-            let cookie = format!(
-                "dft_session={}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax",
-                sess_tok
-            );
+            let sess_tok = match create_session(state, &uname) {
+                Ok(t) => t,
+                Err(e) => return send_json_error(stream, 500, &e.to_string()),
+            };
+            let cookie = build_session_cookie(&sess_tok, 2_592_000, state.is_https_request(req));
             send_json(
                 stream,
                 201,
@@ -1157,14 +1402,18 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
             );
         }
         ("POST", ["auth", "logout"]) => {
-            if let Some(tok) = req.cookie("dft_session") {
+            if let Some(tok) = extract_request_session_token(req) {
                 if let Ok(mut sessions) = state.sessions.write() {
-                    sessions.retain(|s| s.token != tok);
-                    let _ = write_json_atomic(&state.data_dir.join("sessions.json"), &*sessions);
+                    sessions.retain(|s| !ct_eq(s.token.as_bytes(), tok.as_bytes()));
+                    if let Err(e) =
+                        write_json_atomic(&state.data_dir.join("sessions.json"), &*sessions)
+                    {
+                        return send_json_error(stream, 500, &e.to_string());
+                    }
                 }
             }
-            let cookie = "dft_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax";
-            send_json(stream, 200, &serde_json::json!({"ok": true}), Some(cookie));
+            let cookie = build_session_cookie("", 0, state.is_https_request(req));
+            send_json(stream, 200, &serde_json::json!({"ok": true}), Some(&cookie));
         }
         ("POST", ["user", "tokens"]) => {
             let Some(cur) = user else {
@@ -1191,12 +1440,18 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                 prefix: raw_token[..14].to_string(),
                 created_at: Utc::now().to_rfc3339(),
             };
-            if let Ok(mut users) = state.users.write() {
-                if let Some(u) = users.iter_mut().find(|u| u.username == cur.username) {
-                    u.tokens.push(rec);
-                    let _ = write_json_atomic(&state.data_dir.join("users.json"), &*users);
+            let mut users = match state.users.write() {
+                Ok(u) => u,
+                Err(_) => return send_json_error(stream, 500, "Lock error"),
+            };
+            if let Some(idx) = users.iter().position(|u| u.username == cur.username) {
+                users[idx].tokens.push(rec);
+                if let Err(e) = write_json_atomic(&state.data_dir.join("users.json"), &*users) {
+                    users[idx].tokens.pop();
+                    return send_json_error(stream, 500, &e.to_string());
                 }
             }
+            drop(users);
             send_json(
                 stream,
                 201,
@@ -1211,12 +1466,19 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
             let Some(cur) = user else {
                 return send_json_error(stream, 401, "Sign in required");
             };
-            if let Ok(mut users) = state.users.write() {
-                if let Some(u) = users.iter_mut().find(|u| u.username == cur.username) {
-                    u.tokens.retain(|t| t.id != *tid);
-                    let _ = write_json_atomic(&state.data_dir.join("users.json"), &*users);
+            let mut users = match state.users.write() {
+                Ok(u) => u,
+                Err(_) => return send_json_error(stream, 500, "Lock error"),
+            };
+            if let Some(idx) = users.iter().position(|u| u.username == cur.username) {
+                let backup = users[idx].tokens.clone();
+                users[idx].tokens.retain(|t| t.id != *tid);
+                if let Err(e) = write_json_atomic(&state.data_dir.join("users.json"), &*users) {
+                    users[idx].tokens = backup;
+                    return send_json_error(stream, 500, &e.to_string());
                 }
             }
+            drop(users);
             send_json(stream, 200, &serde_json::json!({"ok": true}), None);
         }
         ("POST", ["user", "password"]) => {
@@ -1232,17 +1494,55 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                 Ok(b) => b,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            if body.new_password.len() < 4 {
-                return send_json_error(stream, 400, "New password must be at least 4 characters");
+            if body.new_password.len() < 8 {
+                return send_json_error(stream, 400, "New password must be at least 8 characters");
             }
-            if hash_password(&body.current_password, &cur.salt) != cur.password_hash {
-                return send_json_error(stream, 401, "Current password is incorrect");
+            let current_session_tok = extract_request_session_token(req);
+            {
+                let mut users = match state.users.write() {
+                    Ok(u) => u,
+                    Err(_) => return send_json_error(stream, 500, "Lock error"),
+                };
+                let Some(idx) = users.iter().position(|u| u.username == cur.username) else {
+                    return send_json_error(stream, 404, "User not found");
+                };
+                let (ok, _) = verify_password(
+                    &body.current_password,
+                    &users[idx].salt,
+                    &users[idx].password_hash,
+                );
+                if !ok {
+                    return send_json_error(stream, 401, "Current password is incorrect");
+                }
+                let prev_salt = users[idx].salt.clone();
+                let prev_hash = users[idx].password_hash.clone();
+                let new_salt = generate_token_hex(16);
+                let new_hash = hash_password(&body.new_password, &new_salt);
+                users[idx].salt = new_salt;
+                users[idx].password_hash = new_hash;
+                if let Err(e) = write_json_atomic(&state.data_dir.join("users.json"), &*users) {
+                    users[idx].salt = prev_salt;
+                    users[idx].password_hash = prev_hash;
+                    return send_json_error(stream, 500, &e.to_string());
+                }
             }
-            if let Ok(mut users) = state.users.write() {
-                if let Some(u) = users.iter_mut().find(|u| u.username == cur.username) {
-                    u.salt = generate_token_hex(16);
-                    u.password_hash = hash_password(&body.new_password, &u.salt);
-                    let _ = write_json_atomic(&state.data_dir.join("users.json"), &*users);
+            // Revoke all other existing sessions for this user
+            {
+                let mut sessions = match state.sessions.write() {
+                    Ok(s) => s,
+                    Err(_) => return send_json_error(stream, 500, "Lock error"),
+                };
+                sessions.retain(|s| {
+                    if !s.username.eq_ignore_ascii_case(&cur.username) {
+                        return true;
+                    }
+                    current_session_tok
+                        .as_deref()
+                        .is_some_and(|ct| ct_eq(s.token.as_bytes(), ct.as_bytes()))
+                });
+                if let Err(e) = write_json_atomic(&state.data_dir.join("sessions.json"), &*sessions)
+                {
+                    return send_json_error(stream, 500, &e.to_string());
                 }
             }
             send_json(stream, 200, &serde_json::json!({"ok": true}), None);
@@ -1298,10 +1598,10 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
             );
         }
         ("POST", ["orgs"]) => {
-            let actor = user
-                .as_ref()
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
+            let Some(cur) = user.as_ref() else {
+                return send_json_error(stream, 401, "Sign in required to create an organization");
+            };
+            let actor = cur.username.clone();
             #[derive(Deserialize)]
             struct OrgReq {
                 name: String,
@@ -1320,7 +1620,20 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                     "Organization name must be at least 2 characters",
                 );
             }
-            if state.owner_exists(&slug) {
+            // Canonical lock order: users -> orgs
+            let users_guard = match state.users.read() {
+                Ok(u) => u,
+                Err(_) => return send_json_error(stream, 500, "Lock error"),
+            };
+            let mut orgs = match state.orgs.write() {
+                Ok(o) => o,
+                Err(_) => return send_json_error(stream, 500, "Lock error"),
+            };
+            if users_guard
+                .iter()
+                .any(|u| sanitize_slug(&u.username) == slug)
+                || orgs.iter().any(|o| sanitize_slug(&o.name) == slug)
+            {
                 return send_json_error(stream, 409, "Owner name is already taken");
             }
             let org = OrgRecord {
@@ -1334,10 +1647,13 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                 members: vec![actor],
                 created_at: Utc::now().to_rfc3339(),
             };
-            if let Ok(mut orgs) = state.orgs.write() {
-                orgs.push(org.clone());
-                let _ = write_json_atomic(&state.data_dir.join("orgs.json"), &*orgs);
+            orgs.push(org.clone());
+            if let Err(e) = write_json_atomic(&state.data_dir.join("orgs.json"), &*orgs) {
+                orgs.pop();
+                return send_json_error(stream, 500, &e.to_string());
             }
+            drop(orgs);
+            drop(users_guard);
             send_json(stream, 201, &org, None);
         }
 
@@ -1398,13 +1714,25 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
             let limit = req
                 .query_param("limit")
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(40);
+                .unwrap_or(40)
+                .min(250);
+            let visible_repos: HashSet<(String, String)> =
+                list_all_repo_metas(state, user.as_ref())
+                    .into_iter()
+                    .map(|m| (m.owner.to_ascii_lowercase(), m.name.to_ascii_lowercase()))
+                    .collect();
             let events: Vec<ActivityEvent> = state
                 .activity
                 .read()
                 .map(|list| {
                     list.iter()
                         .filter(|e| {
+                            if !visible_repos.contains(&(
+                                e.owner.to_ascii_lowercase(),
+                                e.repo.to_ascii_lowercase(),
+                            )) {
+                                return false;
+                            }
                             if let Some(ref o) = owner_f {
                                 if !e.owner.eq_ignore_ascii_case(o) {
                                     return false;
@@ -1482,7 +1810,13 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
             send_json(stream, 200, &serde_json::json!({ "pulls": out }), None);
         }
         ("GET", ["admin", "overview"]) => {
-            let metas = list_all_repo_metas(state, user.as_ref());
+            let Some(cur) = user.as_ref() else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !cur.is_admin {
+                return send_json_error(stream, 403, "Forbidden: admin privileges required");
+            }
+            let metas = list_all_repo_metas(state, Some(cur));
             let mut total_objects = 0usize;
             let mut total_issues = 0usize;
             let mut total_pulls = 0usize;
@@ -1509,7 +1843,6 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                     "version": env!("CARGO_PKG_VERSION"),
                     "os": env::consts::OS,
                     "arch": env::consts::ARCH,
-                    "data_dir": state.data_dir.to_string_lossy(),
                     "uptime_secs": state.started_at.elapsed().as_secs(),
                     "disk_bytes": disk_bytes,
                     "repo_count": metas.len(),
@@ -1525,6 +1858,9 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
 
         // --- Create & Migrate Repository ---
         ("POST", ["repos"]) => {
+            let Some(cur) = user.as_ref() else {
+                return send_json_error(stream, 401, "Sign in required to create a repository");
+            };
             #[derive(Deserialize)]
             struct CreateRepoReq {
                 owner: Option<String>,
@@ -1539,15 +1875,28 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                 Ok(b) => b,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let actor = user
-                .as_ref()
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
+            let actor = cur.username.clone();
             let owner = sanitize_slug(body.owner.as_deref().unwrap_or(&actor));
             let name = sanitize_slug(&body.name);
-            if name.is_empty() {
-                return send_json_error(stream, 400, "Repository name is required");
+            if owner.is_empty() || name.is_empty() {
+                return send_json_error(stream, 400, "Repository owner and name are required");
             }
+            if !can_manage_owner(&owner, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: cannot create repository under this owner",
+                );
+            }
+            let default_branch = body
+                .default_branch
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            if let Err(e) = validate_server_ref_name(&default_branch) {
+                return send_json_error(stream, 400, &format!("Invalid default_branch: {}", e));
+            }
+
+            let _guard = state.lock_repo_write();
             let rdir = state.repo_dir(&owner, &name);
             if rdir.join("HEAD").exists() {
                 return send_json_error(
@@ -1556,12 +1905,6 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                     &format!("Repository '{}/{}' already exists", owner, name),
                 );
             }
-            let default_branch = body
-                .default_branch
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "main".to_string());
-
-            let _guard = state.repo_lock.write().ok();
             match create_bare_repository(
                 state,
                 &owner,
@@ -1578,6 +1921,9 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
             }
         }
         ("POST", ["repos", "migrate"]) => {
+            let Some(cur) = user.as_ref() else {
+                return send_json_error(stream, 401, "Sign in required to migrate a repository");
+            };
             #[derive(Deserialize)]
             struct MigrateReq {
                 clone_addr: String,
@@ -1590,28 +1936,35 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                 Ok(b) => b,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let actor = user
-                .as_ref()
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
+            let actor = cur.username.clone();
             let owner = sanitize_slug(body.owner.as_deref().unwrap_or(&actor));
             let name = sanitize_slug(&body.name);
-            if name.is_empty() || body.clone_addr.trim().is_empty() {
+            let clone_addr = body.clone_addr.trim();
+            if owner.is_empty() || name.is_empty() || clone_addr.is_empty() {
                 return send_json_error(
                     stream,
                     400,
-                    "Source URL/path and target name are required",
+                    "Source URL, owner, and target name are required",
                 );
             }
-            let rdir = state.repo_dir(&owner, &name);
-            if rdir.join("HEAD").exists() {
+            if !can_manage_owner(&owner, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: cannot migrate repository under this owner",
+                );
+            }
+            if let Err(e) = validate_public_migrate_url(clone_addr) {
+                return send_json_error(stream, 400, &e);
+            }
+            if state.repo_dir(&owner, &name).join("HEAD").exists() {
                 return send_json_error(stream, 409, "Target repository already exists");
             }
 
-            let _guard = state.repo_lock.write().ok();
+            // Network `git clone` runs OUTSIDE `state.repo_lock` inside RAII TempDir
             match migrate_external_repository(
                 state,
-                &body.clone_addr,
+                clone_addr,
                 &owner,
                 &name,
                 body.description.as_deref().unwrap_or(""),
@@ -1619,7 +1972,7 @@ fn handle_api_v1(stream: &mut TcpStream, req: &HttpRequest, state: &Arc<ServerSt
                 &actor,
             ) {
                 Ok(meta) => send_json(stream, 201, &meta, None),
-                Err(e) => send_json_error(stream, 500, &e),
+                Err((status, msg)) => send_json_error(stream, status, &msg),
             }
         }
 
@@ -1642,18 +1995,24 @@ fn handle_repo_api(
     repo_name: &str,
     rest: &[&str],
 ) {
-    let repo_dir = state.repo_dir(owner, repo_name);
+    let clean_owner = sanitize_slug(owner);
+    let clean_repo = sanitize_slug(repo_name);
+    if clean_owner.is_empty() || clean_repo.is_empty() {
+        return send_json_error(stream, 400, "Invalid repository owner or name");
+    }
+    let repo_dir = state.repo_dir(&clean_owner, &clean_repo);
     if !repo_dir.join("HEAD").exists() {
         return send_json_error(
             stream,
             404,
-            &format!("Repository '{}/{}' not found", owner, repo_name),
+            &format!("Repository '{}/{}' not found", clean_owner, clean_repo),
         );
     }
 
-    let mut meta = load_repo_meta(&repo_dir, owner, repo_name);
+    let mut meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
     if meta.private && !can_access_private(&meta, user, state) {
-        return send_json_error(stream, 401, "Private repository — sign in required");
+        let status = if user.is_none() { 401 } else { 403 };
+        return send_json_error(stream, status, "Private repository — sign in required");
     }
 
     let repo = match Repository::open(&repo_dir) {
@@ -1730,6 +2089,16 @@ fn handle_repo_api(
 
         // Update Repo Settings
         ("PATCH", []) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to update repository settings",
+                );
+            }
             #[derive(Deserialize)]
             struct PatchRepo {
                 description: Option<String>,
@@ -1741,42 +2110,81 @@ fn handle_repo_api(
                 Ok(b) => b,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
+            let next_default_branch = body.default_branch.filter(|s| !s.trim().is_empty());
+            if let Some(ref db) = next_default_branch {
+                if let Err(e) = validate_server_ref_name(db.trim()) {
+                    return send_json_error(stream, 400, &format!("Invalid default_branch: {}", e));
+                }
+            }
+            let _guard = state.lock_repo_write();
+            meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
             if let Some(d) = body.description {
                 meta.description = d;
             }
             if let Some(p) = body.private {
                 meta.private = p;
             }
-            if let Some(db) = body.default_branch.filter(|s| !s.trim().is_empty()) {
-                meta.default_branch = db.clone();
-                let _ = fs::write(repo_dir.join("HEAD"), format!("ref: refs/heads/{}\n", db));
+            if let Some(db) = next_default_branch {
+                let db_clean = db.trim().to_string();
+                if let Err(e) = write_file_atomic(
+                    &repo_dir.join("HEAD"),
+                    format!("ref: refs/heads/{}\n", db_clean).as_bytes(),
+                ) {
+                    return send_json_error(stream, 500, &e.to_string());
+                }
+                meta.default_branch = db_clean;
             }
             if let Some(t) = body.topics {
                 meta.topics = t;
             }
             meta.updated_at = Utc::now().to_rfc3339();
-            let _ = save_repo_meta(&repo_dir, &meta);
+            if let Err(e) = save_repo_meta(&repo_dir, &meta) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 200, &meta, None);
         }
 
         // Delete Repository
         ("DELETE", []) => {
-            let _guard = state.repo_lock.write().ok();
-            let _ = fs::remove_dir_all(&repo_dir);
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to delete repository",
+                );
+            }
+            let _guard = state.lock_repo_write();
+            if let Err(e) = fs::remove_dir_all(&repo_dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return send_json_error(
+                        stream,
+                        500,
+                        &format!("Failed to delete repository: {}", e),
+                    );
+                }
+            }
             send_json(stream, 200, &serde_json::json!({"ok": true}), None);
         }
 
         // Star Toggle
         ("POST", ["star"]) => {
-            let actor = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "guest".to_string());
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to star repositories");
+            };
+            let _guard = state.lock_repo_write();
+            meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
+            let actor = cur.username.clone();
             if let Some(pos) = meta.stars.iter().position(|s| s == &actor) {
                 meta.stars.remove(pos);
             } else {
                 meta.stars.push(actor);
             }
-            let _ = save_repo_meta(&repo_dir, &meta);
+            if let Err(e) = save_repo_meta(&repo_dir, &meta) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(
                 stream,
                 200,
@@ -1790,6 +2198,9 @@ fn handle_repo_api(
 
         // Fork Repository
         ("POST", ["fork"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to fork repositories");
+            };
             #[derive(Deserialize)]
             struct ForkReq {
                 target_owner: Option<String>,
@@ -1799,14 +2210,25 @@ fn handle_repo_api(
                 target_owner: None,
                 target_name: None,
             });
-            let actor = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "multiverse".to_string());
+            let actor = cur.username.clone();
             let dst_owner = sanitize_slug(body.target_owner.as_deref().unwrap_or(&actor));
-            let mut dst_name = sanitize_slug(body.target_name.as_deref().unwrap_or(repo_name));
+            let mut dst_name = sanitize_slug(body.target_name.as_deref().unwrap_or(&clean_repo));
+            if dst_owner.is_empty() || dst_name.is_empty() {
+                return send_json_error(stream, 400, "Invalid fork target owner or name");
+            }
+            if !can_manage_owner(&dst_owner, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: cannot fork into the requested owner namespace",
+                );
+            }
             if dst_owner == meta.owner && dst_name == meta.name {
                 dst_name = format!("{}-fork", meta.name);
             }
+
+            let _guard = state.lock_repo_write();
+            meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
             let dst_dir = state.repo_dir(&dst_owner, &dst_name);
             if dst_dir.join("HEAD").exists() {
                 return send_json_error(
@@ -1815,22 +2237,37 @@ fn handle_repo_api(
                     &format!("Fork target '{}/{}' already exists", dst_owner, dst_name),
                 );
             }
-
-            let _guard = state.repo_lock.write().ok();
             if let Some(p) = dst_dir.parent() {
-                let _ = fs::create_dir_all(p);
+                if let Err(e) = fs::create_dir_all(p) {
+                    return send_json_error(stream, 500, &e.to_string());
+                }
             }
             let cow_strat = daft_dimension::cow::detect_best_strategy(&dst_dir);
             if let Err(e) =
                 daft_dimension::cow::CowEngine::clone_dir(&repo_dir, &dst_dir, cow_strat)
             {
+                let _ = fs::remove_dir_all(&dst_dir);
                 return send_json_error(stream, 500, &format!("Fork clone failed: {}", e));
             }
             let _ = fs::remove_file(dst_dir.join("issues.json"));
             let _ = fs::remove_file(dst_dir.join("pulls.json"));
-
-            meta.forks_count += 1;
-            let _ = save_repo_meta(&repo_dir, &meta);
+            let _ = fs::remove_dir_all(dst_dir.join("messages"));
+            let cronos_dir = dst_dir.join("cronos");
+            if cronos_dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(&cronos_dir) {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if fname.starts_with("wal") {
+                            let p = entry.path();
+                            if p.is_dir() {
+                                let _ = fs::remove_dir_all(p);
+                            } else {
+                                let _ = fs::remove_file(p);
+                            }
+                        }
+                    }
+                }
+            }
 
             let fork_meta = RepoMeta {
                 owner: dst_owner.clone(),
@@ -1846,7 +2283,15 @@ fn handle_repo_api(
                 created_at: Utc::now().to_rfc3339(),
                 updated_at: Utc::now().to_rfc3339(),
             };
-            let _ = save_repo_meta(&dst_dir, &fork_meta);
+            if let Err(e) = save_repo_meta(&dst_dir, &fork_meta) {
+                let _ = fs::remove_dir_all(&dst_dir);
+                return send_json_error(stream, 500, &e.to_string());
+            }
+
+            meta.forks_count += 1;
+            if let Err(e) = save_repo_meta(&repo_dir, &meta) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
 
             state.record_activity(ActivityEvent {
                 id: generate_token_hex(8),
@@ -1935,13 +2380,14 @@ fn handle_repo_api(
                     0
                 } else {
                     repo.cas()
-                        .read_raw(&entry.oid)
-                        .map(|r| r.data.len())
+                        .read_header(&entry.oid)
+                        .map(|(_, sz)| sz)
                         .unwrap_or(0)
                 };
                 if !is_dir
                     && readme_content.is_none()
                     && entry.name.to_lowercase().starts_with("readme.")
+                    && size <= MAX_README_BYTES
                 {
                     if let Ok(raw_b) = repo.cas().read_raw(&entry.oid) {
                         if let Ok(txt) = std::str::from_utf8(&raw_b.data) {
@@ -2061,6 +2507,16 @@ fn handle_repo_api(
 
         // Web Create / Edit / Delete File directly in CAS
         ("POST", ["contents"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to modify repository contents",
+                );
+            }
             #[derive(Deserialize)]
             struct WriteFileReq {
                 branch: Option<String>,
@@ -2074,26 +2530,31 @@ fn handle_repo_api(
                 Err(e) => return send_json_error(stream, 400, &e),
             };
             let clean_path = body.path.trim().trim_matches('/').replace('\\', "/");
-            if clean_path.is_empty() || clean_path.contains("..") {
+            if clean_path.is_empty()
+                || clean_path.contains('\0')
+                || clean_path.contains("//")
+                || clean_path
+                    .split('/')
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
                 return send_json_error(stream, 400, "Invalid file path");
             }
 
             let target_branch = body
                 .branch
                 .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| meta.default_branch.clone());
+            if let Err(e) = validate_server_ref_name(&target_branch) {
+                return send_json_error(stream, 400, &format!("Invalid branch name: {}", e));
+            }
             let action = body.action.as_deref().unwrap_or("write");
-            let actor_name = user
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| "Draft Admin".to_string());
-            let actor_login = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
-            let actor_email = user
-                .map(|u| u.email.clone())
-                .unwrap_or_else(|| "admin@draft-vcs.org".to_string());
+            let actor_name = cur.display_name.clone();
+            let actor_login = cur.username.clone();
+            let actor_email = cur.email.clone();
 
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
+            meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
 
             if let Some(owner_dim) = check_fence_violation(&repo_dir, &clean_path, &target_branch) {
                 return send_json_error(
@@ -2154,16 +2615,20 @@ fn handle_repo_api(
             };
 
             // Write ref to dimension if it exists in refs/dimensions, else refs/heads
-            write_dimension_or_head_ref(
+            if let Err(e) = write_dimension_or_head_ref(
                 &repo_dir,
                 &meta.default_branch,
                 &target_branch,
                 &commit_oid,
-            );
+            ) {
+                return send_json_error(stream, 500, &e);
+            }
             let _ = propagate_entanglements_from(&repo, &repo_dir, &target_branch);
 
             meta.updated_at = Utc::now().to_rfc3339();
-            let _ = save_repo_meta(&repo_dir, &meta);
+            if let Err(e) = save_repo_meta(&repo_dir, &meta) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
 
             state.record_activity(ActivityEvent {
                 id: generate_token_hex(8),
@@ -2321,6 +2786,16 @@ fn handle_repo_api(
 
         // Create / Delete Refs (Branches, Parallel Dimensions, Tags)
         ("POST", ["refs"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to create references",
+                );
+            }
             #[derive(Deserialize)]
             struct CreateRefReq {
                 kind: String, // "branch" | "dimension" | "tag"
@@ -2331,30 +2806,35 @@ fn handle_repo_api(
                 Ok(b) => b,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let clean_name = body.name.trim().trim_matches('/');
-            if clean_name.is_empty() || clean_name.contains("..") || clean_name.contains(' ') {
-                return send_json_error(stream, 400, "Invalid reference name");
+            let prefix = match body.kind.as_str() {
+                "dimension" => "refs/dimensions",
+                "tag" => "refs/tags",
+                "branch" | "" => "refs/heads",
+                _ => return send_json_error(stream, 400, "Invalid reference kind"),
+            };
+            let clean_name = body.name.trim();
+            if let Err(e) = validate_server_ref_name(clean_name) {
+                return send_json_error(stream, 400, &format!("Invalid reference name: {}", e));
             }
             let src = body
                 .from_ref
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| meta.default_branch.clone());
+            let _guard = state.lock_repo_write();
             let Some(src_oid) = resolve_any_ref(&repo, &src) else {
                 return send_json_error(stream, 400, "Source revision has no commits yet");
             };
-            let prefix = match body.kind.as_str() {
-                "dimension" => "refs/dimensions",
-                "tag" => "refs/tags",
-                _ => "refs/heads",
+            let full_ref = format!("{}/{}", prefix, clean_name);
+            let ref_path = match resolve_safe_ref_path(&repo_dir, &full_ref) {
+                Ok(p) => p,
+                Err(e) => return send_json_error(stream, 400, &e),
             };
-            let ref_path = repo_dir.join(prefix).join(clean_name);
             if ref_path.exists() {
                 return send_json_error(stream, 409, "Reference already exists");
             }
-            if let Some(p) = ref_path.parent() {
-                let _ = fs::create_dir_all(p);
+            if let Err(e) = write_ref_atomic(&repo_dir, &full_ref, &src_oid.to_hex()) {
+                return send_json_error(stream, 500, &e);
             }
-            let _ = fs::write(&ref_path, format!("{}\n", src_oid.to_hex()));
             send_json(
                 stream,
                 201,
@@ -2368,21 +2848,58 @@ fn handle_repo_api(
             );
         }
         ("DELETE", ["refs"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to delete references",
+                );
+            }
             let kind = req
                 .query_param("kind")
                 .unwrap_or_else(|| "branch".to_string());
-            let name = req.query_param("name").unwrap_or_default();
-            if kind == "branch" && name == meta.default_branch {
-                return send_json_error(stream, 400, "Cannot delete the default branch");
-            }
             let prefix = match kind.as_str() {
                 "dimension" => "refs/dimensions",
                 "tag" => "refs/tags",
-                _ => "refs/heads",
+                "branch" => "refs/heads",
+                _ => return send_json_error(stream, 400, "Invalid reference kind"),
             };
-            let ref_path = repo_dir.join(prefix).join(name.trim_matches('/'));
-            if ref_path.is_file() {
-                let _ = fs::remove_file(ref_path);
+            let raw_name = req.query_param("name").unwrap_or_default();
+            let name = raw_name.trim();
+            if let Err(e) = validate_server_ref_name(name) {
+                return send_json_error(stream, 400, &format!("Invalid reference name: {}", e));
+            }
+            let _guard = state.lock_repo_write();
+            meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
+            if kind == "branch" && name == meta.default_branch {
+                return send_json_error(stream, 400, "Cannot delete the default branch");
+            }
+            let full_ref = format!("{}/{}", prefix, name);
+            let ref_path = match resolve_safe_ref_path(&repo_dir, &full_ref) {
+                Ok(p) => p,
+                Err(e) => return send_json_error(stream, 400, &e),
+            };
+            match fs::symlink_metadata(&ref_path) {
+                Ok(md) if md.file_type().is_symlink() => {
+                    return send_json_error(stream, 400, "Ref path cannot be a symlink");
+                }
+                Ok(md) if md.file_type().is_file() => {
+                    if let Err(e) = fs::remove_file(&ref_path) {
+                        return send_json_error(
+                            stream,
+                            500,
+                            &format!("Failed to delete reference: {}", e),
+                        );
+                    }
+                }
+                Ok(_) => {
+                    return send_json_error(stream, 400, "Reference path is not a regular file");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return send_json_error(stream, 500, &e.to_string()),
             }
             send_json(stream, 200, &serde_json::json!({"ok": true}), None);
         }
@@ -2413,6 +2930,9 @@ fn handle_repo_api(
             );
         }
         ("POST", ["issues"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to create an issue");
+            };
             #[derive(Deserialize)]
             struct NewIssue {
                 title: String,
@@ -2427,11 +2947,9 @@ fn handle_repo_api(
             if body.title.trim().is_empty() {
                 return send_json_error(stream, 400, "Issue title is required");
             }
-            let actor = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
+            let actor = cur.username.clone();
 
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let mut issues: Vec<IssueRecord> =
                 read_json_file(&repo_dir.join("issues.json")).unwrap_or_default();
             let next_num = issues.iter().map(|i| i.number).max().unwrap_or(0) + 1;
@@ -2449,7 +2967,9 @@ fn handle_repo_api(
                 updated_at: now.clone(),
             };
             issues.push(rec.clone());
-            let _ = write_json_atomic(&repo_dir.join("issues.json"), &issues);
+            if let Err(e) = write_json_atomic(&repo_dir.join("issues.json"), &issues) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
 
             state.record_activity(ActivityEvent {
                 id: generate_token_hex(8),
@@ -2465,7 +2985,9 @@ fn handle_repo_api(
             send_json(stream, 201, &rec, None);
         }
         ("GET", ["issues", num_str]) => {
-            let num = num_str.parse::<u64>().unwrap_or(0);
+            let Ok(num) = num_str.parse::<u64>() else {
+                return send_json_error(stream, 400, "Invalid issue number");
+            };
             let issues: Vec<IssueRecord> =
                 read_json_file(&repo_dir.join("issues.json")).unwrap_or_default();
             match issues.into_iter().find(|i| i.number == num) {
@@ -2474,7 +2996,12 @@ fn handle_repo_api(
             }
         }
         ("PATCH", ["issues", num_str]) => {
-            let num = num_str.parse::<u64>().unwrap_or(0);
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to update an issue");
+            };
+            let Ok(num) = num_str.parse::<u64>() else {
+                return send_json_error(stream, 400, "Invalid issue number");
+            };
             #[derive(Deserialize)]
             struct PatchIssue {
                 state: Option<String>,
@@ -2486,12 +3013,20 @@ fn handle_repo_api(
                 Ok(p) => p,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let mut issues: Vec<IssueRecord> =
                 read_json_file(&repo_dir.join("issues.json")).unwrap_or_default();
             let Some(iss) = issues.iter_mut().find(|i| i.number == num) else {
                 return send_json_error(stream, 404, "Issue not found");
             };
+            if !iss.author.eq_ignore_ascii_case(&cur.username) && !can_write_repo(&meta, cur, state)
+            {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: only the issue author or a repository maintainer may edit this issue",
+                );
+            }
             if let Some(s) = patch.state {
                 iss.state = s;
             }
@@ -2506,11 +3041,18 @@ fn handle_repo_api(
             }
             iss.updated_at = Utc::now().to_rfc3339();
             let updated = iss.clone();
-            let _ = write_json_atomic(&repo_dir.join("issues.json"), &issues);
+            if let Err(e) = write_json_atomic(&repo_dir.join("issues.json"), &issues) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 200, &updated, None);
         }
         ("POST", ["issues", num_str, "comments"]) => {
-            let num = num_str.parse::<u64>().unwrap_or(0);
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to comment on an issue");
+            };
+            let Ok(num) = num_str.parse::<u64>() else {
+                return send_json_error(stream, 400, "Invalid issue number");
+            };
             #[derive(Deserialize)]
             struct NewCmt {
                 body: String,
@@ -2519,10 +3061,8 @@ fn handle_repo_api(
                 Ok(c) => c,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let actor = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
-            let _guard = state.repo_lock.write().ok();
+            let actor = cur.username.clone();
+            let _guard = state.lock_repo_write();
             let mut issues: Vec<IssueRecord> =
                 read_json_file(&repo_dir.join("issues.json")).unwrap_or_default();
             let Some(iss) = issues.iter_mut().find(|i| i.number == num) else {
@@ -2538,7 +3078,9 @@ fn handle_repo_api(
             });
             iss.updated_at = now;
             let updated = iss.clone();
-            let _ = write_json_atomic(&repo_dir.join("issues.json"), &issues);
+            if let Err(e) = write_json_atomic(&repo_dir.join("issues.json"), &issues) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 201, &updated, None);
         }
 
@@ -2583,6 +3125,13 @@ fn handle_repo_api(
             );
         }
         ("POST", ["pulls"]) => {
+            let Some(cur) = user else {
+                return send_json_error(
+                    stream,
+                    401,
+                    "Sign in required to create a convergence request",
+                );
+            };
             #[derive(Deserialize)]
             struct NewPull {
                 title: String,
@@ -2597,19 +3146,22 @@ fn handle_repo_api(
             if body.title.trim().is_empty() {
                 return send_json_error(stream, 400, "Title is required");
             }
-            if body.head_ref == body.base_ref {
+            let head_ref = body.head_ref.trim().to_string();
+            let base_ref = body.base_ref.trim().to_string();
+            if let Err(e) = validate_server_ref_name(&base_ref) {
+                return send_json_error(stream, 400, &format!("Invalid base_ref: {}", e));
+            }
+            if head_ref == base_ref {
                 return send_json_error(stream, 400, "Source and target refs must be different");
             }
-            if resolve_any_ref(&repo, &body.head_ref).is_none()
-                || resolve_any_ref(&repo, &body.base_ref).is_none()
+            if resolve_any_ref(&repo, &head_ref).is_none()
+                || resolve_any_ref(&repo, &base_ref).is_none()
             {
                 return send_json_error(stream, 400, "Source or target reference does not exist");
             }
-            let actor = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
+            let actor = cur.username.clone();
 
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let mut pulls: Vec<PullRecord> =
                 read_json_file(&repo_dir.join("pulls.json")).unwrap_or_default();
             let next_num = pulls.iter().map(|p| p.number).max().unwrap_or(0) + 1;
@@ -2619,8 +3171,8 @@ fn handle_repo_api(
                 title: body.title.trim().to_string(),
                 body: body.body.unwrap_or_default(),
                 author: actor.clone(),
-                head_ref: body.head_ref,
-                base_ref: body.base_ref,
+                head_ref,
+                base_ref,
                 state: "open".to_string(),
                 merged_by: None,
                 merge_commit: None,
@@ -2629,7 +3181,9 @@ fn handle_repo_api(
                 updated_at: now.clone(),
             };
             pulls.push(rec.clone());
-            let _ = write_json_atomic(&repo_dir.join("pulls.json"), &pulls);
+            if let Err(e) = write_json_atomic(&repo_dir.join("pulls.json"), &pulls) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
 
             state.record_activity(ActivityEvent {
                 id: generate_token_hex(8),
@@ -2648,7 +3202,9 @@ fn handle_repo_api(
             send_json(stream, 201, &rec, None);
         }
         ("GET", ["pulls", num_str]) => {
-            let num = num_str.parse::<u64>().unwrap_or(0);
+            let Ok(num) = num_str.parse::<u64>() else {
+                return send_json_error(stream, 400, "Invalid pull request number");
+            };
             let pulls: Vec<PullRecord> =
                 read_json_file(&repo_dir.join("pulls.json")).unwrap_or_default();
             let Some(pr) = pulls.into_iter().find(|p| p.number == num) else {
@@ -2666,23 +3222,30 @@ fn handle_repo_api(
             );
         }
         ("POST", ["pulls", num_str, "merge"]) => {
-            let num = num_str.parse::<u64>().unwrap_or(0);
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to merge");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to merge convergence requests",
+                );
+            }
+            let Ok(num) = num_str.parse::<u64>() else {
+                return send_json_error(stream, 400, "Invalid pull request number");
+            };
             #[derive(Deserialize, Default)]
             struct MergeReq {
                 message: Option<String>,
             }
             let mreq: MergeReq = req.json().unwrap_or_default();
-            let actor_name = user
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| "Draft Admin".to_string());
-            let actor_login = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
-            let actor_email = user
-                .map(|u| u.email.clone())
-                .unwrap_or_else(|| "admin@draft-vcs.org".to_string());
+            let actor_name = cur.display_name.clone();
+            let actor_login = cur.username.clone();
+            let actor_email = cur.email.clone();
 
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
+            meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
             let mut pulls: Vec<PullRecord> =
                 read_json_file(&repo_dir.join("pulls.json")).unwrap_or_default();
             let Some(pr) = pulls.iter_mut().find(|p| p.number == num) else {
@@ -2690,6 +3253,9 @@ fn handle_repo_api(
             };
             if pr.state != "open" {
                 return send_json_error(stream, 400, "Convergence request is not open");
+            }
+            if let Err(e) = validate_server_ref_name(&pr.base_ref) {
+                return send_json_error(stream, 400, &format!("Invalid base_ref: {}", e));
             }
 
             let Some(base_oid) = resolve_any_ref(&repo, &pr.base_ref) else {
@@ -2774,17 +3340,15 @@ fn handle_repo_api(
                 Err(e) => return send_json_error(stream, 500, &e.to_string()),
             };
 
-            // Update target ref
-            let dim_target = repo_dir.join("refs/dimensions").join(&pr.base_ref);
-            let target_file = if dim_target.exists() {
-                dim_target
-            } else {
-                repo_dir.join("refs/heads").join(&pr.base_ref)
-            };
-            if let Some(p) = target_file.parent() {
-                let _ = fs::create_dir_all(p);
+            // Update target ref safely & atomically
+            if let Err(e) = write_dimension_or_head_ref(
+                &repo_dir,
+                &meta.default_branch,
+                &pr.base_ref,
+                &merge_oid,
+            ) {
+                return send_json_error(stream, 500, &e);
             }
-            let _ = fs::write(&target_file, format!("{}\n", merge_oid.to_hex()));
 
             let now = Utc::now().to_rfc3339();
             pr.state = "merged".to_string();
@@ -2792,10 +3356,14 @@ fn handle_repo_api(
             pr.merge_commit = Some(merge_oid.to_hex());
             pr.updated_at = now.clone();
             let updated_pr = pr.clone();
-            let _ = write_json_atomic(&repo_dir.join("pulls.json"), &pulls);
+            if let Err(e) = write_json_atomic(&repo_dir.join("pulls.json"), &pulls) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
 
             meta.updated_at = now.clone();
-            let _ = save_repo_meta(&repo_dir, &meta);
+            if let Err(e) = save_repo_meta(&repo_dir, &meta) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
 
             state.record_activity(ActivityEvent {
                 id: generate_token_hex(8),
@@ -2815,7 +3383,12 @@ fn handle_repo_api(
             send_json(stream, 200, &updated_pr, None);
         }
         ("PATCH", ["pulls", num_str]) => {
-            let num = num_str.parse::<u64>().unwrap_or(0);
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to update pull requests");
+            };
+            let Ok(num) = num_str.parse::<u64>() else {
+                return send_json_error(stream, 400, "Invalid pull request number");
+            };
             #[derive(Deserialize)]
             struct PatchPull {
                 state: Option<String>,
@@ -2826,12 +3399,20 @@ fn handle_repo_api(
                 Ok(p) => p,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let mut pulls: Vec<PullRecord> =
                 read_json_file(&repo_dir.join("pulls.json")).unwrap_or_default();
             let Some(pr) = pulls.iter_mut().find(|p| p.number == num) else {
                 return send_json_error(stream, 404, "Pull request not found");
             };
+            if !pr.author.eq_ignore_ascii_case(&cur.username) && !can_write_repo(&meta, cur, state)
+            {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: only the author or a repository maintainer may edit this pull request",
+                );
+            }
             if let Some(s) = patch.state {
                 pr.state = s;
             }
@@ -2843,11 +3424,18 @@ fn handle_repo_api(
             }
             pr.updated_at = Utc::now().to_rfc3339();
             let updated = pr.clone();
-            let _ = write_json_atomic(&repo_dir.join("pulls.json"), &pulls);
+            if let Err(e) = write_json_atomic(&repo_dir.join("pulls.json"), &pulls) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 200, &updated, None);
         }
         ("POST", ["pulls", num_str, "comments"]) => {
-            let num = num_str.parse::<u64>().unwrap_or(0);
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to comment");
+            };
+            let Ok(num) = num_str.parse::<u64>() else {
+                return send_json_error(stream, 400, "Invalid pull request number");
+            };
             #[derive(Deserialize)]
             struct NewCmt {
                 body: String,
@@ -2856,10 +3444,8 @@ fn handle_repo_api(
                 Ok(c) => c,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let actor = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
-            let _guard = state.repo_lock.write().ok();
+            let actor = cur.username.clone();
+            let _guard = state.lock_repo_write();
             let mut pulls: Vec<PullRecord> =
                 read_json_file(&repo_dir.join("pulls.json")).unwrap_or_default();
             let Some(pr) = pulls.iter_mut().find(|p| p.number == num) else {
@@ -2875,7 +3461,9 @@ fn handle_repo_api(
             });
             pr.updated_at = now;
             let updated = pr.clone();
-            let _ = write_json_atomic(&repo_dir.join("pulls.json"), &pulls);
+            if let Err(e) = write_json_atomic(&repo_dir.join("pulls.json"), &pulls) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 201, &updated, None);
         }
 
@@ -2990,6 +3578,16 @@ fn handle_repo_api(
 
         // --- Wavefunction Collapse ('dft collapse') — Atomic Multi-Dimension Collapse ---
         ("POST", ["collapse"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to collapse dimensions",
+                );
+            }
             #[derive(Deserialize, Default)]
             struct CollapseReq {
                 into: Option<String>,
@@ -3001,19 +3599,18 @@ fn handle_repo_api(
             let target = body
                 .into
                 .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| meta.default_branch.clone());
+            if let Err(e) = validate_server_ref_name(&target) {
+                return send_json_error(stream, 400, &format!("Invalid target ref: {}", e));
+            }
             let dry_run = body.dry_run.unwrap_or(false);
-            let actor_name = user
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| "Draft Swarm".to_string());
-            let actor_login = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
-            let actor_email = user
-                .map(|u| u.email.clone())
-                .unwrap_or_else(|| "swarm@draft.local".to_string());
+            let actor_name = cur.display_name.clone();
+            let actor_login = cur.username.clone();
+            let actor_email = cur.email.clone();
 
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
+            meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
             let candidates: Vec<String> = match body.dimensions {
                 Some(list) if !list.is_empty() => list,
                 _ => list_dimension_items(&repo)
@@ -3038,7 +3635,9 @@ fn handle_repo_api(
                 Ok(res) => {
                     if !dry_run {
                         meta.updated_at = Utc::now().to_rfc3339();
-                        let _ = save_repo_meta(&repo_dir, &meta);
+                        if let Err(e) = save_repo_meta(&repo_dir, &meta) {
+                            return send_json_error(stream, 500, &e.to_string());
+                        }
                         if let Some(cid) = res.get("commit_id").and_then(|v| v.as_str()) {
                             append_cronos_wal(
                                 &repo_dir,
@@ -3070,6 +3669,16 @@ fn handle_repo_api(
 
         // --- Multi-Dimension Convergence ('dft converge') ---
         ("POST", ["converge"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to converge dimensions",
+                );
+            }
             #[derive(Deserialize)]
             struct ConvergeReq {
                 dimensions: Vec<String>,
@@ -3091,19 +3700,18 @@ fn handle_repo_api(
             let target = body
                 .into
                 .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| meta.default_branch.clone());
+            if let Err(e) = validate_server_ref_name(&target) {
+                return send_json_error(stream, 400, &format!("Invalid target ref: {}", e));
+            }
             let dry_run = body.dry_run.unwrap_or(false);
-            let actor_name = user
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| "Draft Swarm".to_string());
-            let actor_login = user
-                .map(|u| u.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
-            let actor_email = user
-                .map(|u| u.email.clone())
-                .unwrap_or_else(|| "swarm@draft.local".to_string());
+            let actor_name = cur.display_name.clone();
+            let actor_login = cur.username.clone();
+            let actor_email = cur.email.clone();
 
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
+            meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
             match execute_server_multi_converge(
                 &repo,
                 &repo_dir,
@@ -3119,7 +3727,9 @@ fn handle_repo_api(
                 Ok(res) => {
                     if !dry_run {
                         meta.updated_at = Utc::now().to_rfc3339();
-                        let _ = save_repo_meta(&repo_dir, &meta);
+                        if let Err(e) = save_repo_meta(&repo_dir, &meta) {
+                            return send_json_error(stream, 500, &e.to_string());
+                        }
                         if let Some(cid) = res.get("commit_id").and_then(|v| v.as_str()) {
                             append_cronos_wal(
                                 &repo_dir,
@@ -3148,6 +3758,16 @@ fn handle_repo_api(
 
         // --- Domino Cascade Propagation ('dft cascade') ---
         ("POST", ["cascade"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to cascade dimensions",
+                );
+            }
             #[derive(Deserialize, Default)]
             struct CascadeReq {
                 from: Option<String>,
@@ -3156,15 +3776,12 @@ fn handle_repo_api(
             let source = body
                 .from
                 .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| meta.default_branch.clone());
-            let actor_name = user
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| "Draft Swarm".to_string());
-            let actor_email = user
-                .map(|u| u.email.clone())
-                .unwrap_or_else(|| "swarm@draft.local".to_string());
+            let actor_name = cur.display_name.clone();
+            let actor_email = cur.email.clone();
 
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             match execute_server_cascade(
                 &repo,
                 &repo_dir,
@@ -3188,6 +3805,16 @@ fn handle_repo_api(
 
         // --- Surgical Commit Splice ('dft splice') ---
         ("POST", ["splice"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to splice commits",
+                );
+            }
             #[derive(Deserialize)]
             struct SpliceReq {
                 commit: String,
@@ -3197,20 +3824,20 @@ fn handle_repo_api(
                 Ok(b) => b,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let actor_name = user
-                .map(|u| u.display_name.clone())
-                .unwrap_or_else(|| "Draft Swarm".to_string());
-            let actor_email = user
-                .map(|u| u.email.clone())
-                .unwrap_or_else(|| "swarm@draft.local".to_string());
+            let into_clean = body.into.trim();
+            if let Err(e) = validate_server_ref_name(into_clean) {
+                return send_json_error(stream, 400, &format!("Invalid target ref: {}", e));
+            }
+            let actor_name = cur.display_name.clone();
+            let actor_email = cur.email.clone();
 
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             match execute_server_splice(
                 &repo,
                 &repo_dir,
                 &meta.default_branch,
                 &body.commit,
-                &body.into,
+                into_clean,
                 &actor_name,
                 &actor_email,
             ) {
@@ -3221,6 +3848,16 @@ fn handle_repo_api(
 
         // --- Territory Claims & Hard Fences ('dft claim' / 'dft yield' / 'dft fence') ---
         ("POST", ["territory", "claim"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to modify territory claims",
+                );
+            }
             #[derive(Deserialize)]
             struct ClaimReq {
                 path: String,
@@ -3236,16 +3873,17 @@ fn handle_repo_api(
             if p.is_empty() {
                 return send_json_error(stream, 400, "Path is required");
             }
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let terr_dir = repo_dir.join("territory");
-            let _ = fs::create_dir_all(&terr_dir);
+            if let Err(e) = fs::create_dir_all(&terr_dir) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             let mut claims: serde_json::Map<String, serde_json::Value> =
                 read_json_file(&terr_dir.join("claims.json")).unwrap_or_default();
             let actor = body
                 .agent
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| user.map(|u| u.username.clone()))
-                .unwrap_or_else(|| "agent-swarm".to_string());
+                .unwrap_or_else(|| cur.username.clone());
             claims.insert(
                 p.clone(),
                 serde_json::json!({
@@ -3256,7 +3894,9 @@ fn handle_repo_api(
                     "claimed_at": Utc::now().to_rfc3339(),
                 }),
             );
-            let _ = write_json_atomic(&terr_dir.join("claims.json"), &claims);
+            if let Err(e) = write_json_atomic(&terr_dir.join("claims.json"), &claims) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(
                 stream,
                 200,
@@ -3265,6 +3905,16 @@ fn handle_repo_api(
             );
         }
         ("POST", ["territory", "yield"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to release territory claims",
+                );
+            }
             #[derive(Deserialize)]
             struct YieldReq {
                 path: String,
@@ -3273,12 +3923,14 @@ fn handle_repo_api(
                 Ok(b) => b,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let terr_dir = repo_dir.join("territory");
             let mut claims: serde_json::Map<String, serde_json::Value> =
                 read_json_file(&terr_dir.join("claims.json")).unwrap_or_default();
             claims.remove(body.path.trim().trim_start_matches('/'));
-            let _ = write_json_atomic(&terr_dir.join("claims.json"), &claims);
+            if let Err(e) = write_json_atomic(&terr_dir.join("claims.json"), &claims) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(
                 stream,
                 200,
@@ -3287,6 +3939,16 @@ fn handle_repo_api(
             );
         }
         ("POST", ["territory", "fence"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to modify territory fences",
+                );
+            }
             #[derive(Deserialize)]
             struct FenceReq {
                 path: String,
@@ -3299,9 +3961,14 @@ fn handle_repo_api(
                 Err(e) => return send_json_error(stream, 400, &e),
             };
             let p = body.path.trim().trim_start_matches('/').to_string();
-            let _guard = state.repo_lock.write().ok();
+            if p.is_empty() {
+                return send_json_error(stream, 400, "Fence path is required");
+            }
+            let _guard = state.lock_repo_write();
             let terr_dir = repo_dir.join("territory");
-            let _ = fs::create_dir_all(&terr_dir);
+            if let Err(e) = fs::create_dir_all(&terr_dir) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             let mut fences: Vec<serde_json::Value> =
                 read_json_file(&terr_dir.join("fences.json")).unwrap_or_default();
             fences.retain(|f| {
@@ -3320,7 +3987,9 @@ fn handle_repo_api(
                     "created_at": Utc::now().to_rfc3339(),
                 }));
             }
-            let _ = write_json_atomic(&terr_dir.join("fences.json"), &fences);
+            if let Err(e) = write_json_atomic(&terr_dir.join("fences.json"), &fences) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(
                 stream,
                 200,
@@ -3339,6 +4008,16 @@ fn handle_repo_api(
             );
         }
         ("POST", ["entangle"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to manage entanglement rules",
+                );
+            }
             #[derive(Deserialize)]
             struct EntReq {
                 dim1: String,
@@ -3349,33 +4028,38 @@ fn handle_repo_api(
                 Ok(b) => b,
                 Err(e) => return send_json_error(stream, 400, &e),
             };
-            if body.dim1.trim() == body.dim2.trim() {
+            let d1 = body.dim1.trim();
+            let d2 = body.dim2.trim();
+            if let Err(e) = validate_server_ref_name(d1).and_then(|_| validate_server_ref_name(d2))
+            {
+                return send_json_error(stream, 400, &format!("Invalid dimension name: {}", e));
+            }
+            if d1 == d2 {
                 return send_json_error(stream, 400, "Select two distinct dimensions to entangle");
             }
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let ent_dir = repo_dir.join("entangle");
-            let _ = fs::create_dir_all(&ent_dir);
+            if let Err(e) = fs::create_dir_all(&ent_dir) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             let mut rules = load_entanglements_json(&repo_dir);
             let rule = serde_json::json!({
                 "id": generate_token_hex(6),
-                "dim1": body.dim1.trim(),
-                "dim2": body.dim2.trim(),
+                "dim1": d1,
+                "dim2": d2,
                 "paths": body.paths.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "*".to_string()),
                 "direction": "bidirectional",
                 "created_at": Utc::now().to_rfc3339(),
             });
             rules.push(rule.clone());
-            let _ = write_json_atomic(&ent_dir.join("rules.json"), &rules);
-            let propagated = propagate_entanglements_from(&repo, &repo_dir, body.dim1.trim());
+            if let Err(e) = write_json_atomic(&ent_dir.join("rules.json"), &rules) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
+            let propagated = propagate_entanglements_from(&repo, &repo_dir, d1);
             append_cronos_wal(
                 &repo_dir,
                 "entangle",
-                &format!(
-                    "Linked {} <-> {} ({} files synced)",
-                    body.dim1.trim(),
-                    body.dim2.trim(),
-                    propagated
-                ),
+                &format!("Linked {} <-> {} ({} files synced)", d1, d2, propagated),
                 None,
             );
             send_json(
@@ -3386,11 +4070,23 @@ fn handle_repo_api(
             );
         }
         ("DELETE", ["entangle", rule_id]) => {
-            let _guard = state.repo_lock.write().ok();
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to remove entanglement rules",
+                );
+            }
+            let _guard = state.lock_repo_write();
             let ent_dir = repo_dir.join("entangle");
             let mut rules = load_entanglements_json(&repo_dir);
             rules.retain(|r| r.get("id").and_then(|v| v.as_str()) != Some(*rule_id));
-            let _ = write_json_atomic(&ent_dir.join("rules.json"), &rules);
+            if let Err(e) = write_json_atomic(&ent_dir.join("rules.json"), &rules) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 200, &serde_json::json!({ "ok": true }), None);
         }
 
@@ -3404,7 +4100,17 @@ fn handle_repo_api(
             );
         }
         ("POST", ["cronos"]) => {
-            let _guard = state.repo_lock.write().ok();
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to trigger Cronos sweep",
+                );
+            }
+            let _guard = state.lock_repo_write();
             let mut synced_files = 0usize;
             for d in list_dimension_items(&repo) {
                 if let Some(dn) = d["name"].as_str() {
@@ -3446,6 +4152,16 @@ fn handle_repo_api(
             );
         }
         ("POST", ["agents"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to register agents",
+                );
+            }
             #[derive(Deserialize)]
             struct RegAgent {
                 name: String,
@@ -3461,9 +4177,11 @@ fn handle_repo_api(
             if slug.is_empty() {
                 return send_json_error(stream, 400, "Agent name is required");
             }
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let agents_dir = repo_dir.join("agents");
-            let _ = fs::create_dir_all(&agents_dir);
+            if let Err(e) = fs::create_dir_all(&agents_dir) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             let now = Utc::now().to_rfc3339();
             let dim_val = body
                 .assigned_dimension
@@ -3480,10 +4198,22 @@ fn handle_repo_api(
                 "last_heartbeat": now,
                 "registered_at": now,
             });
-            let _ = write_json_atomic(&agents_dir.join(format!("{}.json", slug)), &record);
+            if let Err(e) = write_json_atomic(&agents_dir.join(format!("{}.json", slug)), &record) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 201, &record, None);
         }
         ("POST", ["agents", "heartbeat"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to update agent heartbeats",
+                );
+            }
             #[derive(Deserialize)]
             struct HbReq {
                 name: String,
@@ -3495,7 +4225,10 @@ fn handle_repo_api(
                 Err(e) => return send_json_error(stream, 400, &e),
             };
             let slug = sanitize_slug(&body.name);
-            let _guard = state.repo_lock.write().ok();
+            if slug.is_empty() {
+                return send_json_error(stream, 400, "Agent name is required");
+            }
+            let _guard = state.lock_repo_write();
             let path = repo_dir.join("agents").join(format!("{}.json", slug));
             let mut rec: serde_json::Value = read_json_file(&path).unwrap_or_else(|| {
                 serde_json::json!({
@@ -3511,7 +4244,9 @@ fn handle_repo_api(
             if let Some(dim) = body.dimension.filter(|s| !s.trim().is_empty()) {
                 rec["assigned_dimension"] = serde_json::Value::String(dim);
             }
-            let _ = write_json_atomic(&path, &rec);
+            if let Err(e) = write_json_atomic(&path, &rec) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 200, &rec, None);
         }
         ("GET", ["messages"]) => {
@@ -3523,6 +4258,9 @@ fn handle_repo_api(
             );
         }
         ("POST", ["messages"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to send messages");
+            };
             #[derive(Deserialize)]
             struct MsgReq {
                 sender: Option<String>,
@@ -3537,11 +4275,11 @@ fn handle_repo_api(
             if body.body.trim().is_empty() {
                 return send_json_error(stream, 400, "Message body is required");
             }
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let mut msgs = load_messages_json(&repo_dir);
             let msg = serde_json::json!({
                 "id": generate_token_hex(6),
-                "sender": body.sender.filter(|s| !s.trim().is_empty()).or_else(|| user.map(|u| u.username.clone())).unwrap_or_else(|| "coordinator".to_string()),
+                "sender": body.sender.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| cur.username.clone()),
                 "recipient": body.recipient.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "*".to_string()),
                 "subject": body.subject.unwrap_or_else(|| "swarm-sync".to_string()),
                 "body": body.body.trim(),
@@ -3551,7 +4289,9 @@ fn handle_repo_api(
             if msgs.len() > 200 {
                 msgs.truncate(200);
             }
-            let _ = write_json_atomic(&repo_dir.join("messages/swarm_inbox.json"), &msgs);
+            if let Err(e) = write_json_atomic(&repo_dir.join("messages/swarm_inbox.json"), &msgs) {
+                return send_json_error(stream, 500, &e.to_string());
+            }
             send_json(stream, 201, &msg, None);
         }
 
@@ -3565,6 +4305,16 @@ fn handle_repo_api(
             );
         }
         ("POST", ["snapshots"]) => {
+            let Some(cur) = user else {
+                return send_json_error(stream, 401, "Sign in required to create snapshots");
+            };
+            if !can_write_repo(&meta, cur, state) {
+                return send_json_error(
+                    stream,
+                    403,
+                    "Forbidden: insufficient permissions to create snapshots",
+                );
+            }
             #[derive(Deserialize, Default)]
             struct SnapReq {
                 dimension: Option<String>,
@@ -3572,7 +4322,7 @@ fn handle_repo_api(
                 label: Option<String>,
             }
             let body: SnapReq = req.json().unwrap_or_default();
-            let _guard = state.repo_lock.write().ok();
+            let _guard = state.lock_repo_write();
             let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
             let suffix = body
                 .label
@@ -3599,12 +4349,18 @@ fn handle_repo_api(
             let mut created = Vec::new();
             for dim in targets {
                 if let Some(oid) = resolve_any_ref(&repo, &dim) {
-                    let snap_name = format!("{}/{}", sanitize_slug(&dim), suffix);
-                    let p = repo_dir.join("refs/snapshots").join(&snap_name);
-                    if let Some(parent) = p.parent() {
-                        let _ = fs::create_dir_all(parent);
+                    let dim_slug = sanitize_slug(&dim);
+                    if dim_slug.is_empty() {
+                        continue;
                     }
-                    let _ = fs::write(&p, format!("{}\n", oid.to_hex()));
+                    let snap_name = format!("{}/{}", dim_slug, suffix);
+                    if validate_server_ref_name(&snap_name).is_err() {
+                        continue;
+                    }
+                    let full_ref = format!("refs/snapshots/{}", snap_name);
+                    if let Err(e) = write_ref_atomic(&repo_dir, &full_ref, &oid.to_hex()) {
+                        return send_json_error(stream, 500, &e);
+                    }
                     created.push(snap_name);
                 }
             }
@@ -3628,56 +4384,156 @@ fn handle_raw_blob(
     repo_name: &str,
     ref_and_path: &str,
 ) {
-    let repo_dir = state.repo_dir(owner, repo_name);
-    if !repo_dir.join("HEAD").exists() {
-        send_response(stream, 404, "text/plain", b"Repository not found", None);
+    let clean_owner = sanitize_slug(owner);
+    let clean_repo = sanitize_slug(repo_name);
+    if clean_owner.is_empty() || clean_repo.is_empty() {
+        send_response(
+            stream,
+            400,
+            "text/plain; charset=utf-8",
+            b"Invalid repository",
+            None,
+        );
         return;
     }
-    let meta = load_repo_meta(&repo_dir, owner, repo_name);
+    let repo_dir = state.repo_dir(&clean_owner, &clean_repo);
+    if !repo_dir.join("HEAD").exists() {
+        send_response(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"Repository not found",
+            None,
+        );
+        return;
+    }
+    let meta = load_repo_meta(&repo_dir, &clean_owner, &clean_repo);
     let user = state.authenticate(req);
     if meta.private && !can_access_private(&meta, user.as_ref(), state) {
-        send_response(stream, 401, "text/plain", b"Unauthorized", None);
+        let status = if user.is_none() { 401 } else { 403 };
+        send_response(
+            stream,
+            status,
+            "text/plain; charset=utf-8",
+            b"Unauthorized",
+            None,
+        );
         return;
     }
     let Ok(repo) = Repository::open(&repo_dir) else {
-        send_response(stream, 500, "text/plain", b"Open error", None);
+        send_response(
+            stream,
+            500,
+            "text/plain; charset=utf-8",
+            b"Open error",
+            None,
+        );
         return;
     };
 
     // Match longest ref prefix or first path segment
     let Some((ref_name, file_path)) = split_ref_and_filepath(&repo, ref_and_path) else {
-        send_response(stream, 404, "text/plain", b"Ref/path not found", None);
+        send_response(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"Ref/path not found",
+            None,
+        );
         return;
     };
 
     let Some(commit_oid) = resolve_any_ref(&repo, &ref_name) else {
-        send_response(stream, 404, "text/plain", b"Ref not found", None);
+        send_response(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"Ref not found",
+            None,
+        );
         return;
     };
     let Ok(rc) = repo.cas().read_raw(&commit_oid) else {
-        send_response(stream, 404, "text/plain", b"Commit missing", None);
+        send_response(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"Commit missing",
+            None,
+        );
         return;
     };
     let Ok(commit) = Commit::deserialize(&rc.data) else {
-        send_response(stream, 500, "text/plain", b"Corrupt commit", None);
+        send_response(
+            stream,
+            500,
+            "text/plain; charset=utf-8",
+            b"Corrupt commit",
+            None,
+        );
         return;
     };
     let Some((mode, blob_oid)) = lookup_path_in_tree(repo.cas().as_ref(), &commit.tree, &file_path)
     else {
-        send_response(stream, 404, "text/plain", b"File not found", None);
+        send_response(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"File not found",
+            None,
+        );
         return;
     };
     if mode.is_tree() {
-        send_response(stream, 400, "text/plain", b"Path is a directory", None);
+        send_response(
+            stream,
+            400,
+            "text/plain; charset=utf-8",
+            b"Path is a directory",
+            None,
+        );
         return;
     }
     let Ok(raw_b) = repo.cas().read_raw(&blob_oid) else {
-        send_response(stream, 404, "text/plain", b"Blob missing", None);
+        send_response(
+            stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"Blob missing",
+            None,
+        );
         return;
     };
 
-    let mime = guess_mime(&file_path);
-    send_response(
+    let lower = file_path.to_ascii_lowercase();
+    let is_active_markup = lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".xhtml");
+    let mime = if is_active_markup {
+        "text/plain; charset=utf-8"
+    } else {
+        guess_mime(&file_path)
+    };
+    let safe_fname: String = file_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("download")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let safe_fname = if safe_fname.is_empty() {
+        "download".to_string()
+    } else {
+        safe_fname
+    };
+    let disp = format!("attachment; filename=\"{}\"", safe_fname);
+    let mut extra_headers: Vec<(&str, &str)> =
+        vec![("Content-Security-Policy", "default-src 'none'; sandbox")];
+    if is_active_markup {
+        extra_headers.push(("Content-Disposition", &disp));
+    }
+    send_response_with_headers(
         stream,
         200,
         mime,
@@ -3687,6 +4543,7 @@ fn handle_raw_blob(
             &raw_b.data
         },
         None,
+        &extra_headers,
     );
 }
 
@@ -3706,7 +4563,13 @@ fn create_bare_repository(
     topics: Vec<String>,
     actor: &str,
 ) -> Result<RepoMeta, String> {
-    let repo_dir = state.repo_dir(owner, name);
+    validate_server_ref_name(default_branch)?;
+    let clean_owner = sanitize_slug(owner);
+    let clean_name = sanitize_slug(name);
+    if clean_owner.is_empty() || clean_name.is_empty() {
+        return Err("Invalid repository owner or name".to_string());
+    }
+    let repo_dir = state.repo_dir(&clean_owner, &clean_name);
     if let Some(p) = repo_dir.parent() {
         fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
@@ -3723,8 +4586,8 @@ fn create_bare_repository(
 
     let now = Utc::now().to_rfc3339();
     let meta = RepoMeta {
-        owner: sanitize_slug(owner),
-        name: sanitize_slug(name),
+        owner: clean_owner,
+        name: clean_name,
         description: description.to_string(),
         private,
         default_branch: default_branch.to_string(),
@@ -3777,11 +4640,11 @@ fn create_bare_repository(
         let raw_c = RawObject::new(ObjectType::Commit, commit.serialize());
         let c_oid = repo.cas().write_raw(&raw_c).map_err(|e| e.to_string())?;
 
-        let branch_ref = repo_dir.join("refs/heads").join(default_branch);
-        if let Some(p) = branch_ref.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        fs::write(branch_ref, format!("{}\n", c_oid.to_hex())).map_err(|e| e.to_string())?;
+        write_ref_atomic(
+            &repo_dir,
+            &format!("refs/heads/{}", default_branch),
+            &c_oid.to_hex(),
+        )?;
     }
 
     state.record_activity(ActivityEvent {
@@ -3807,33 +4670,52 @@ fn migrate_external_repository(
     description: &str,
     private: bool,
     actor: &str,
-) -> Result<RepoMeta, String> {
-    let mut tmp_clone: Option<PathBuf> = None;
-    let src_dir = if clone_addr.starts_with("http://")
-        || clone_addr.starts_with("https://")
-        || clone_addr.starts_with("git@")
-    {
-        let tmp = env::temp_dir().join(format!("dft-migrate-{}", generate_token_hex(8)));
-        let out = Command::new("git")
-            .args(["clone", "--depth", "1", clone_addr, &tmp.to_string_lossy()])
-            .output()
-            .map_err(|e| format!("Failed to invoke git clone: {}", e))?;
-        if !out.status.success() {
-            let _ = fs::remove_dir_all(&tmp);
-            return Err(format!(
+) -> Result<RepoMeta, (u16, String)> {
+    validate_public_migrate_url(clone_addr).map_err(|e| (400, e))?;
+    let safe_url = sanitize_url_for_display(clone_addr);
+
+    // Clone into an RAII TempDir OUTSIDE state.repo_lock so network I/O never stalls other requests
+    let tmp_root = tempfile::Builder::new()
+        .prefix("dft-migrate-")
+        .tempdir()
+        .map_err(|e| (500, format!("Failed creating migration temp dir: {}", e)))?;
+    let src_dir = tmp_root.path().join("repo");
+
+    let out = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "clone",
+            "--depth",
+            "1",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.symlinks=false",
+            "--",
+            clone_addr,
+        ])
+        .arg(&src_dir)
+        .output()
+        .map_err(|e| (500, format!("Failed to invoke git clone: {}", e)))?;
+
+    if !out.status.success() {
+        return Err((
+            400,
+            format!(
                 "git clone failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        tmp_clone = Some(tmp.clone());
-        tmp
-    } else {
-        let p = PathBuf::from(clone_addr);
-        if !p.exists() {
-            return Err(format!("Local path '{}' does not exist", clone_addr));
-        }
-        p
-    };
+            ),
+        ));
+    }
+
+    // Acquire repo_lock ONLY for creating the target repo and ingesting cloned objects
+    let _guard = state.lock_repo_write();
+    let repo_dir = state.repo_dir(owner, name);
+    if repo_dir.join("HEAD").exists() {
+        return Err((409, "Target repository already exists".to_string()));
+    }
 
     let mut meta = create_bare_repository(
         state,
@@ -3845,61 +4727,119 @@ fn migrate_external_repository(
         false,
         vec!["migrated".to_string()],
         actor,
-    )?;
-    let repo_dir = state.repo_dir(owner, name);
-    let repo = Repository::open(&repo_dir).map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| (500, e))?;
 
-    let mut files = BTreeMap::new();
-    let ignore = daft_core::worktree::DaftIgnore::load_from_workdir(&src_dir);
-    for entry in walkdir::WalkDir::new(&src_dir)
-        .into_iter()
-        .filter_entry(|e| {
-            let fname = e.file_name().to_string_lossy();
-            fname != ".git" && fname != ".dft" && !ignore.should_prune_entry(e, &src_dir)
-        })
-        .flatten()
-    {
-        if entry.file_type().is_file() {
+    let ingest_result: Result<(), (u16, String)> = (|| {
+        let repo = Repository::open(&repo_dir).map_err(|e| (500, e.to_string()))?;
+        let mut files = BTreeMap::new();
+        let mut total_bytes: u64 = 0;
+        let ignore = daft_core::worktree::DaftIgnore::load_from_workdir(&src_dir);
+
+        for entry in walkdir::WalkDir::new(&src_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.path_is_symlink() || e.file_type().is_symlink() {
+                    return false;
+                }
+                let fname = e.file_name().to_string_lossy();
+                fname != ".git" && fname != ".dft" && !ignore.should_prune_entry(e, &src_dir)
+            })
+            .flatten()
+        {
+            if entry.path_is_symlink() || entry.file_type().is_symlink() {
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(md) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if md.file_type().is_symlink() || !md.file_type().is_file() {
+                continue;
+            }
+            let file_len = md.len();
+            if file_len > MAX_MIGRATE_FILE_BYTES {
+                return Err((
+                    400,
+                    format!(
+                        "Migrated file '{}' ({} bytes) exceeds per-file limit ({} bytes)",
+                        entry.path().display(),
+                        file_len,
+                        MAX_MIGRATE_FILE_BYTES
+                    ),
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(file_len);
+            if total_bytes > MAX_MIGRATE_TOTAL_BYTES {
+                return Err((
+                    400,
+                    format!(
+                        "Migrated repository exceeds total size limit ({} bytes)",
+                        MAX_MIGRATE_TOTAL_BYTES
+                    ),
+                ));
+            }
             if let Ok(rel) = entry.path().strip_prefix(&src_dir) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 if !rel_str.is_empty() && !ignore.is_ignored(&rel_str, false) {
-                    if let Ok(bytes) = fs::read(entry.path()) {
-                        if let Ok(blob_oid) = repo.cas().write_blob(&bytes) {
-                            files.insert(rel_str, (FileMode::REGULAR, blob_oid));
-                        }
+                    use std::io::Read;
+                    let f = fs::File::open(entry.path())
+                        .map_err(|e| (500, format!("Failed reading migrated file: {}", e)))?;
+                    let mut bytes = Vec::with_capacity((file_len as usize).min(64 * 1024));
+                    f.take(MAX_MIGRATE_FILE_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| (500, format!("Failed reading migrated file: {}", e)))?;
+                    if bytes.len() as u64 > MAX_MIGRATE_FILE_BYTES {
+                        return Err((
+                            400,
+                            format!(
+                                "Migrated file '{}' exceeds per-file limit ({} bytes)",
+                                rel_str, MAX_MIGRATE_FILE_BYTES
+                            ),
+                        ));
                     }
+                    let blob_oid = repo
+                        .cas()
+                        .write_blob(&bytes)
+                        .map_err(|e| (500, e.to_string()))?;
+                    files.insert(rel_str, (FileMode::REGULAR, blob_oid));
                 }
             }
         }
-    }
 
-    if let Some(tmp) = tmp_clone {
-        let _ = fs::remove_dir_all(tmp);
-    }
-
-    if !files.is_empty() {
-        let tree_oid =
-            build_hierarchical_tree(repo.cas().as_ref(), &files).map_err(|e| e.to_string())?;
-        let sig = Signature::now(actor, format!("{}@draft.local", actor));
-        let commit = Commit::new(
-            tree_oid,
-            Vec::new(),
-            sig.clone(),
-            sig,
-            format!("chore: migrated from {}", clone_addr),
-        );
-        let raw_c = RawObject::new(ObjectType::Commit, commit.serialize());
-        let c_oid = repo.cas().write_raw(&raw_c).map_err(|e| e.to_string())?;
-        let branch_ref = repo_dir.join("refs/heads/main");
-        if let Some(p) = branch_ref.parent() {
-            let _ = fs::create_dir_all(p);
+        if !files.is_empty() {
+            let tree_oid = build_hierarchical_tree(repo.cas().as_ref(), &files)
+                .map_err(|e| (500, e.to_string()))?;
+            let sig = Signature::now(actor, format!("{}@draft.local", actor));
+            let commit = Commit::new(
+                tree_oid,
+                Vec::new(),
+                sig.clone(),
+                sig,
+                format!("chore: migrated from {}", safe_url),
+            );
+            let raw_c = RawObject::new(ObjectType::Commit, commit.serialize());
+            let c_oid = repo
+                .cas()
+                .write_raw(&raw_c)
+                .map_err(|e| (500, e.to_string()))?;
+            write_ref_atomic(&repo_dir, "refs/heads/main", &c_oid.to_hex())
+                .map_err(|e| (500, e))?;
         }
-        let _ = fs::write(branch_ref, format!("{}\n", c_oid.to_hex()));
-    }
 
-    meta.migrated_from = Some(clone_addr.to_string());
-    meta.updated_at = Utc::now().to_rfc3339();
-    let _ = save_repo_meta(&repo_dir, &meta);
+        meta.migrated_from = Some(safe_url.clone());
+        meta.updated_at = Utc::now().to_rfc3339();
+        save_repo_meta(&repo_dir, &meta).map_err(|e| (500, e.to_string()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = ingest_result {
+        let _ = fs::remove_dir_all(&repo_dir);
+        return Err(err);
+    }
 
     Ok(meta)
 }
@@ -4209,7 +5149,7 @@ fn write_dimension_or_head_ref(
     default_branch: &str,
     target_name: &str,
     commit_oid: &ObjectId,
-) {
+) -> Result<(), String> {
     let resolved_name = if target_name == "mainline"
         && !repo_dir.join("refs/dimensions/mainline").exists()
         && !repo_dir.join("refs/heads/mainline").exists()
@@ -4218,16 +5158,15 @@ fn write_dimension_or_head_ref(
     } else {
         target_name
     };
-    let dim_ref = repo_dir.join("refs/dimensions").join(resolved_name);
-    let ref_file = if dim_ref.exists() {
-        dim_ref
+    validate_server_ref_name(resolved_name)?;
+    let dim_full = format!("refs/dimensions/{}", resolved_name);
+    let dim_ref = resolve_safe_ref_path(repo_dir, &dim_full)?;
+    let target_full = if dim_ref.exists() {
+        dim_full
     } else {
-        repo_dir.join("refs/heads").join(resolved_name)
+        format!("refs/heads/{}", resolved_name)
     };
-    if let Some(p) = ref_file.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    let _ = fs::write(&ref_file, format!("{}\n", commit_oid.to_hex()));
+    write_ref_atomic(repo_dir, &target_full, &commit_oid.to_hex())
 }
 
 fn check_fence_violation(repo_dir: &Path, file_path: &str, current_dim: &str) -> Option<String> {
@@ -4240,6 +5179,7 @@ fn check_fence_violation(repo_dir: &Path, file_path: &str, current_dim: &str) ->
         }
     };
     let cur_norm = norm(current_dim);
+    let normalized_fp = file_path.trim_start_matches('/');
     let fences: Vec<serde_json::Value> =
         read_json_file(&repo_dir.join("territory/fences.json")).unwrap_or_default();
     for f in fences {
@@ -4247,14 +5187,24 @@ fn check_fence_violation(repo_dir: &Path, file_path: &str, current_dim: &str) ->
             .get("path")
             .and_then(|v| v.as_str())
             .or_else(|| f.as_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim();
         let owner = f
             .get("dimension")
             .and_then(|v| v.as_str())
             .unwrap_or("mainline");
         if !fpath.is_empty() && norm(owner) != cur_norm {
-            let clean_f = fpath.trim_end_matches('*').trim_end_matches('/');
-            if file_path == fpath || (!clean_f.is_empty() && file_path.starts_with(clean_f)) {
+            let norm_f = fpath.trim_start_matches('/');
+            if norm_f == "*" || norm_f == "**" || norm_f == "**/*" {
+                return Some(owner.to_string());
+            }
+            let clean_f = norm_f.trim_end_matches('*').trim_end_matches('/');
+            if normalized_fp == norm_f
+                || (!clean_f.is_empty()
+                    && (normalized_fp == clean_f
+                        || (normalized_fp.starts_with(clean_f)
+                            && normalized_fp.as_bytes().get(clean_f.len()) == Some(&b'/'))))
+            {
                 return Some(owner.to_string());
             }
         }
@@ -4393,8 +5343,11 @@ fn propagate_entanglements_from(repo: &Repository, repo_dir: &Path, source_dim: 
                 let raw = RawObject::new(ObjectType::Commit, c.serialize());
                 if let Ok(c_oid) = repo.cas().write_raw(&raw) {
                     let meta = load_repo_meta(repo_dir, "", "");
-                    write_dimension_or_head_ref(repo_dir, &meta.default_branch, peer, &c_oid);
-                    total_propagated += changed;
+                    if write_dimension_or_head_ref(repo_dir, &meta.default_branch, peer, &c_oid)
+                        .is_ok()
+                    {
+                        total_propagated += changed;
+                    }
                 }
             }
         }
@@ -4609,7 +5562,10 @@ fn execute_server_multi_converge(
                 "conflicting_files": cfiles,
             }));
         } else {
-            current_tree = mres.write_clean_tree(cas).map_err(|e| e.to_string())?;
+            // Do NOT write tree objects into CAS during dry_run (prevents orphaned CAS bloat)
+            if !dry_run {
+                current_tree = mres.write_clean_tree(cas).map_err(|e| e.to_string())?;
+            }
             if !parents.contains(&d_oid) {
                 parents.push(d_oid);
             }
@@ -4664,7 +5620,7 @@ fn execute_server_multi_converge(
     let commit = Commit::new(current_tree, parents, sig.clone(), sig, msg);
     let raw = RawObject::new(ObjectType::Commit, commit.serialize());
     let commit_oid = cas.write_raw(&raw).map_err(|e| e.to_string())?;
-    write_dimension_or_head_ref(repo_dir, default_branch, target, &commit_oid);
+    write_dimension_or_head_ref(repo_dir, default_branch, target, &commit_oid)?;
 
     Ok(serde_json::json!({
         "ok": true,
@@ -4748,7 +5704,7 @@ fn execute_server_cascade(
             );
             let raw = RawObject::new(ObjectType::Commit, c.serialize());
             let c_oid = cas.write_raw(&raw).map_err(|e| e.to_string())?;
-            write_dimension_or_head_ref(repo_dir, default_branch, dname, &c_oid);
+            write_dimension_or_head_ref(repo_dir, default_branch, dname, &c_oid)?;
             propagated.push(dname.to_string());
         }
     }
@@ -4826,7 +5782,7 @@ fn execute_server_splice(
     );
     let raw = RawObject::new(ObjectType::Commit, c.serialize());
     let c_oid = cas.write_raw(&raw).map_err(|e| e.to_string())?;
-    write_dimension_or_head_ref(repo_dir, default_branch, into_dim, &c_oid);
+    write_dimension_or_head_ref(repo_dir, default_branch, into_dim, &c_oid)?;
 
     Ok(serde_json::json!({
         "ok": true,
@@ -5228,28 +6184,30 @@ fn summarize_repo_card(state: &ServerState, m: &RepoMeta, base_url: &str) -> ser
     })
 }
 
-fn can_access_private(meta: &RepoMeta, user: Option<&UserRecord>, state: &ServerState) -> bool {
-    let Some(u) = user else {
-        return false;
-    };
-    if u.is_admin || u.username.eq_ignore_ascii_case(&meta.owner) {
+fn can_manage_owner(owner: &str, user: &UserRecord, state: &ServerState) -> bool {
+    if user.is_admin || user.username.eq_ignore_ascii_case(owner) {
         return true;
     }
     if let Ok(orgs) = state.orgs.read() {
-        if let Some(org) = orgs
-            .iter()
-            .find(|o| o.name.eq_ignore_ascii_case(&meta.owner))
-        {
+        if let Some(org) = orgs.iter().find(|o| o.name.eq_ignore_ascii_case(owner)) {
             if org
                 .members
                 .iter()
-                .any(|m| m.eq_ignore_ascii_case(&u.username))
+                .any(|m| m.eq_ignore_ascii_case(&user.username))
             {
                 return true;
             }
         }
     }
     false
+}
+
+fn can_write_repo(meta: &RepoMeta, user: &UserRecord, state: &ServerState) -> bool {
+    can_manage_owner(&meta.owner, user, state)
+}
+
+fn can_access_private(meta: &RepoMeta, user: Option<&UserRecord>, state: &ServerState) -> bool {
+    user.is_some_and(|u| can_write_repo(meta, u, state))
 }
 
 fn load_territory_json(repo_dir: &Path) -> serde_json::Value {
@@ -5280,7 +6238,36 @@ fn load_agents_json(repo_dir: &Path) -> Vec<serde_json::Value> {
     out
 }
 
-fn create_session(state: &ServerState, username: &str) -> String {
+fn build_session_cookie(token: &str, max_age_secs: i64, is_https: bool) -> String {
+    if is_https {
+        format!(
+            "dft_session={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax; Secure",
+            token, max_age_secs
+        )
+    } else {
+        format!(
+            "dft_session={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
+            token, max_age_secs
+        )
+    }
+}
+
+fn extract_request_session_token(req: &HttpRequest) -> Option<String> {
+    if let Some(auth_hdr) = req.headers.get("authorization") {
+        if let Some(bearer) = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("token "))
+        {
+            let tok = bearer.trim();
+            if !tok.is_empty() && !tok.starts_with("dft_pat_") {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    req.cookie("dft_session")
+}
+
+fn create_session(state: &ServerState, username: &str) -> Result<String, CliError> {
     let tok = generate_token_hex(24);
     let now = Utc::now().timestamp();
     let sess = SessionRecord {
@@ -5289,16 +6276,359 @@ fn create_session(state: &ServerState, username: &str) -> String {
         created_at: now,
         expires_at: now + 30 * 86_400,
     };
-    if let Ok(mut sessions) = state.sessions.write() {
-        sessions.retain(|s| s.expires_at > now);
-        sessions.push(sess);
-        let _ = write_json_atomic(&state.data_dir.join("sessions.json"), &*sessions);
+    let mut sessions = state
+        .sessions
+        .write()
+        .map_err(|_| CliError::General("Session store lock poisoned".to_string()))?;
+    // 1. Evict expired sessions
+    sessions.retain(|s| s.expires_at > now);
+    // 2. Enforce per-user session cap (keep newest MAX_SESSIONS_PER_USER - 1 before adding new one)
+    let mut user_indices: Vec<(usize, i64)> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.username.eq_ignore_ascii_case(username))
+        .map(|(i, s)| (i, s.created_at))
+        .collect();
+    if user_indices.len() >= MAX_SESSIONS_PER_USER {
+        user_indices.sort_by_key(|&(_, ts)| ts);
+        let to_evict = user_indices.len() + 1 - MAX_SESSIONS_PER_USER;
+        let evict_set: HashSet<usize> = user_indices
+            .into_iter()
+            .take(to_evict)
+            .map(|(i, _)| i)
+            .collect();
+        let mut idx = 0usize;
+        sessions.retain(|_| {
+            let keep = !evict_set.contains(&idx);
+            idx += 1;
+            keep
+        });
     }
-    tok
+    // 3. Enforce global session cap (keep newest MAX_TOTAL_SESSIONS - 1 before adding new one)
+    if sessions.len() >= MAX_TOTAL_SESSIONS {
+        sessions.sort_by_key(|s| s.created_at);
+        let drop_cnt = sessions.len() + 1 - MAX_TOTAL_SESSIONS;
+        sessions.drain(..drop_cnt);
+    }
+    sessions.push(sess);
+    write_json_atomic(&state.data_dir.join("sessions.json"), &*sessions)?;
+    Ok(tok)
+}
+
+fn is_valid_http_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
+        return false;
+    }
+    if host.contains('[') || host.contains(']') {
+        if !host.starts_with('[') {
+            return false;
+        }
+        let Some(end_bracket) = host.find(']') else {
+            return false;
+        };
+        let inside = &host[1..end_bracket];
+        if inside.is_empty()
+            || !inside
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        let rest = &host[end_bracket + 1..];
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().is_err()
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    let name_part = if let Some((h, port_str)) = host.split_once(':') {
+        if port_str.contains(':')
+            || port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().is_err()
+        {
+            return false;
+        }
+        h
+    } else {
+        host
+    };
+    !name_part.is_empty()
+        && !name_part.starts_with('.')
+        && !name_part.ends_with('.')
+        && !name_part.contains("..")
+}
+
+fn validate_server_ref_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 255 {
+        return Err("Ref name must be between 1 and 255 characters".to_string());
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains("//") {
+        return Err("Ref name cannot start/end with '/' or contain '//'".to_string());
+    }
+    if name.contains('\\') || name.contains('\0') {
+        return Err("Ref name contains forbidden characters".to_string());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(
+            "Ref name may only contain ASCII letters, digits, '.', '_', '-', and '/'".to_string(),
+        );
+    }
+    for comp in name.split('/') {
+        if comp.is_empty()
+            || comp == "."
+            || comp == ".."
+            || comp.contains("..")
+            || comp.starts_with('.')
+            || comp.ends_with('.')
+            || comp.ends_with(".lock")
+        {
+            return Err(format!("Invalid ref path component '{}'", comp));
+        }
+    }
+    for comp in Path::new(name).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err("Ref name contains non-normal path component".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_full_ref_name(full_ref: &str) -> Result<(), String> {
+    let suffix = full_ref
+        .strip_prefix("refs/heads/")
+        .or_else(|| full_ref.strip_prefix("refs/dimensions/"))
+        .or_else(|| full_ref.strip_prefix("refs/tags/"))
+        .or_else(|| full_ref.strip_prefix("refs/snapshots/"))
+        .ok_or_else(|| {
+            format!(
+                "Ref '{}' must start with 'refs/heads/', 'refs/dimensions/', 'refs/tags/', or 'refs/snapshots/'",
+                full_ref
+            )
+        })?;
+    validate_server_ref_name(suffix)
+}
+
+fn resolve_safe_ref_path(repo_dir: &Path, full_ref: &str) -> Result<PathBuf, String> {
+    validate_full_ref_name(full_ref)?;
+    let suffix = full_ref
+        .strip_prefix("refs/")
+        .ok_or_else(|| "Ref must start with 'refs/'".to_string())?;
+    let refs_root = repo_dir.join("refs");
+    let target = refs_root.join(suffix);
+    if !target.starts_with(&refs_root) {
+        return Err("Ref path escapes refs directory".to_string());
+    }
+    // Check existing path components inside refs/ for symlinks
+    let mut cursor = refs_root.clone();
+    for comp in Path::new(suffix).components() {
+        let Component::Normal(seg) = comp else {
+            return Err("Invalid ref path component".to_string());
+        };
+        cursor.push(seg);
+        if let Ok(md) = fs::symlink_metadata(&cursor) {
+            if md.file_type().is_symlink() {
+                return Err("Ref path must not traverse symbolic links".to_string());
+            }
+        }
+    }
+    // Verify canonical nearest existing ancestor stays strictly within canonical refs_root
+    if refs_root.exists() {
+        let canon_refs = refs_root
+            .canonicalize()
+            .map_err(|e| format!("Failed resolving refs directory: {}", e))?;
+        let mut anc: &Path = &target;
+        while !anc.exists() {
+            match anc.parent() {
+                Some(p) => anc = p,
+                None => return Err("Ref path has no existing ancestor".to_string()),
+            }
+        }
+        let canon_anc = anc
+            .canonicalize()
+            .map_err(|e| format!("Failed resolving ref ancestor: {}", e))?;
+        if !canon_anc.starts_with(&canon_refs) {
+            return Err("Resolved ref path escapes repository refs directory".to_string());
+        }
+    }
+    Ok(target)
+}
+
+fn write_ref_atomic(repo_dir: &Path, full_ref: &str, commit_hex: &str) -> Result<(), String> {
+    let oid = ObjectId::from_hex(commit_hex.trim())
+        .map_err(|_| format!("Invalid commit OID '{}'", commit_hex.trim()))?;
+    let target = resolve_safe_ref_path(repo_dir, full_ref)?;
+    let content = format!("{}\n", oid.to_hex());
+    write_file_atomic(&target, content.as_bytes()).map_err(|e| e.to_string())
+}
+
+fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ssrf_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            // Deprecated IPv4-compatible ::w.x.y.z
+            if s[0..6] == [0; 6] && (s[6] != 0 || s[7] > 1) {
+                let v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                return is_forbidden_ssrf_ip(IpAddr::V4(v4));
+            }
+            // NAT64 well-known prefix 64:ff9b::/96
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                return is_forbidden_ssrf_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+        }
+    }
+}
+
+fn validate_public_migrate_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(
+            "Only public https:// and http:// repository URLs are permitted for migration"
+                .to_string(),
+        );
+    }
+    let parsed = parse_http_url(trimmed).map_err(|e| e.to_string())?;
+    let host_lower = parsed.host.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err("Migration from local or internal hosts is forbidden".to_string());
+    }
+    let addr_spec = if parsed.host.contains(':') {
+        format!("[{}]:{}", parsed.host, parsed.port)
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    let addrs: Vec<_> = addr_spec
+        .to_socket_addrs()
+        .map_err(|e| format!("Failed resolving migration host '{}': {}", parsed.host, e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "Migration host '{}' resolved to no addresses",
+            parsed.host
+        ));
+    }
+    for sa in &addrs {
+        if is_forbidden_ssrf_ip(sa.ip()) {
+            return Err(format!(
+                "Migration host '{}' resolved to blocked non-public address",
+                parsed.host
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_raw_with_overlay(
+    cas: &daft_core::cas::ObjectStore,
+    overlay: &HashMap<ObjectId, &RawObject>,
+    oid: &ObjectId,
+) -> Option<RawObject> {
+    if let Some(raw) = overlay.get(oid) {
+        return Some((*raw).clone());
+    }
+    cas.read_raw(oid).ok()
+}
+
+fn flatten_tree_with_overlay(
+    cas: &daft_core::cas::ObjectStore,
+    overlay: &HashMap<ObjectId, &RawObject>,
+    tree_oid: &ObjectId,
+    prefix: &str,
+    out: &mut BTreeMap<String, (FileMode, ObjectId)>,
+) {
+    flatten_tree_with_overlay_depth(cas, overlay, tree_oid, prefix, out, 0);
+}
+
+fn flatten_tree_with_overlay_depth(
+    cas: &daft_core::cas::ObjectStore,
+    overlay: &HashMap<ObjectId, &RawObject>,
+    tree_oid: &ObjectId,
+    prefix: &str,
+    out: &mut BTreeMap<String, (FileMode, ObjectId)>,
+    depth: usize,
+) {
+    if depth > 128 {
+        return;
+    }
+    let Some(raw) = read_raw_with_overlay(cas, overlay, tree_oid) else {
+        return;
+    };
+    let Ok(tree) = Tree::deserialize(&raw.data) else {
+        return;
+    };
+    for entry in tree.entries() {
+        let full_path = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{}/{}", prefix, entry.name)
+        };
+        if entry.mode.is_tree() {
+            flatten_tree_with_overlay_depth(cas, overlay, &entry.oid, &full_path, out, depth + 1);
+        } else {
+            out.insert(full_path, (entry.mode, entry.oid));
+        }
+    }
 }
 
 fn sanitize_slug(raw: &str) -> String {
-    let s: String = raw
+    let mut s: String = raw
         .trim()
         .chars()
         .map(|c| {
@@ -5309,7 +6639,21 @@ fn sanitize_slug(raw: &str) -> String {
             }
         })
         .collect();
-    s.trim_matches('.').trim_matches('-').to_string()
+    while s.contains("..") {
+        s = s.replace("..", "-");
+    }
+    s.trim_matches(|c| c == '.' || c == '-').to_string()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -5318,7 +6662,60 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn hmac_sha256_key_pads(key: &[u8]) -> (Sha256, Sha256) {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    (inner, outer)
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let (inner_base, outer_base) = hmac_sha256_key_pads(password);
+
+    let mut inner = inner_base.clone();
+    inner.update(salt);
+    inner.update(1u32.to_be_bytes());
+    let first_inner = inner.finalize();
+
+    let mut outer = outer_base.clone();
+    outer.update(first_inner);
+    let mut u: [u8; 32] = outer.finalize().into();
+    let mut out = u;
+
+    for _ in 1..iterations {
+        let mut ih = inner_base.clone();
+        ih.update(u);
+        let id = ih.finalize();
+        let mut oh = outer_base.clone();
+        oh.update(id);
+        u = oh.finalize().into();
+        for (dst, src) in out.iter_mut().zip(u.iter()) {
+            *dst ^= *src;
+        }
+    }
+    out
+}
+
 fn hash_password(password: &str, salt: &str) -> String {
+    let dk = pbkdf2_hmac_sha256(password.as_bytes(), salt.as_bytes(), PBKDF2_ITERATIONS);
+    format!("{}{}", PBKDF2_PREFIX, hex::encode(dk))
+}
+
+fn legacy_hash_password(password: &str, salt: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(b":draft-server-v1:");
@@ -5326,19 +6723,88 @@ fn hash_password(password: &str, salt: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn generate_token_hex(byte_len: usize) -> String {
-    let mut seed = Vec::new();
-    seed.extend_from_slice(&Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
+/// Verifies a password against either PBKDF2-HMAC-SHA256 or legacy SHA-256 hashes.
+/// Returns `(matched, needs_rehash)`.
+fn verify_password(password: &str, salt: &str, stored_hash: &str) -> (bool, bool) {
+    if let Some(rest) = stored_hash.strip_prefix("pbkdf2-sha256:") {
+        let Some((iter_str, expected_hex)) = rest.split_once(':') else {
+            return (false, false);
+        };
+        let Ok(iters) = iter_str.parse::<u32>() else {
+            return (false, false);
+        };
+        if iters == 0 || iters > 2_000_000 {
+            return (false, false);
+        }
+        let dk = pbkdf2_hmac_sha256(password.as_bytes(), salt.as_bytes(), iters);
+        let derived_hex = hex::encode(dk);
+        let matched = ct_eq(derived_hex.as_bytes(), expected_hex.as_bytes());
+        return (matched, matched && iters < PBKDF2_ITERATIONS);
+    }
+    let legacy = legacy_hash_password(password, salt);
+    let matched = ct_eq(legacy.as_bytes(), stored_hash.as_bytes());
+    (matched, matched)
+}
+
+fn fill_csprng_bytes(buf: &mut [u8]) {
+    if buf.is_empty() {
+        return;
+    }
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         use std::io::Read;
-        let mut rnd = vec![0u8; byte_len];
-        if f.read_exact(&mut rnd).is_ok() {
-            return hex::encode(rnd);
+        if f.read_exact(buf).is_ok() {
+            return;
         }
     }
-    let digest = sha256_hex(&seed);
-    digest[..digest.len().min(byte_len * 2)].to_string()
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        unsafe {
+            libc::arc4random_buf(buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let ret = unsafe {
+                libc::getrandom(
+                    buf[filled..].as_mut_ptr() as *mut libc::c_void,
+                    buf.len() - filled,
+                    0,
+                )
+            };
+            if ret > 0 {
+                filled += ret as usize;
+            } else if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("OS CSPRNG getrandom failed: {}", err);
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "linux"
+    )))]
+    panic!("Cryptographically secure OS random generator unavailable");
+}
+
+fn generate_token_hex(byte_len: usize) -> String {
+    let mut rnd = vec![0u8; byte_len];
+    fill_csprng_bytes(&mut rnd);
+    hex::encode(rnd)
 }
 
 fn read_json_file<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -5346,16 +6812,37 @@ fn read_json_file<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(&s).ok()
 }
 
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let parent = path.parent().ok_or_else(|| {
+        CliError::General(format!(
+            "Target path '{}' has no parent directory",
+            path.display()
+        ))
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        CliError::General(format!(
+            "Failed creating temp file in '{}': {}",
+            parent.display(),
+            e
+        ))
+    })?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| {
+        CliError::General(format!(
+            "Failed persisting '{}': {}",
+            path.display(),
+            e.error
+        ))
+    })?;
+    Ok(())
+}
+
 fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, val: &T) -> Result<(), CliError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(val)
         .map_err(|e| CliError::General(format!("JSON serialize error: {}", e)))?;
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_file_atomic(path, &bytes)
 }
 
 fn compute_dir_size(path: &Path) -> u64 {
@@ -5370,9 +6857,7 @@ fn compute_dir_size(path: &Path) -> u64 {
 
 fn guess_mime(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".svg") {
-        "image/svg+xml"
-    } else if lower.ends_with(".png") {
+    if lower.ends_with(".png") {
         "image/png"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
@@ -5382,44 +6867,66 @@ fn guess_mime(path: &str) -> &'static str {
         "image/gif"
     } else if lower.ends_with(".json") {
         "application/json"
-    } else if lower.ends_with(".html") {
-        "text/html; charset=utf-8"
     } else {
         "text/plain; charset=utf-8"
     }
 }
 
 fn render_dynamic_install_script(base_url: &str) -> String {
+    let escaped_base = base_url.replace('\'', "'\\''");
+    let expected_os = match env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "Darwin",
+        "freebsd" => "FreeBSD",
+        "openbsd" => "OpenBSD",
+        "netbsd" => "NetBSD",
+        other => other,
+    };
+    let expected_arch = env::consts::ARCH;
     format!(
         r#"#!/bin/sh
 set -e
-SERVER_URL="{base}"
+SERVER_URL='{base}'
+SERVER_OS="{srv_os}"
+SERVER_ARCH="{srv_arch}"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+case "$ARCH" in
+  arm64) NORM_ARCH="aarch64" ;;
+  amd64) NORM_ARCH="x86_64" ;;
+  *) NORM_ARCH="$ARCH" ;;
+esac
 INSTALL_DIR="${{DFT_INSTALL_DIR:-$HOME/.local/bin}}"
 mkdir -p "$INSTALL_DIR"
 
 echo "Installing Draft (dft) CLI from $SERVER_URL ..."
-if [ "$OS" = "Linux" ] && [ "$ARCH" = "x86_64" ]; then
+if [ "$OS" = "$SERVER_OS" ] && [ "$NORM_ARCH" = "$SERVER_ARCH" ]; then
   curl -fsSL "$SERVER_URL/download/dft" -o "$INSTALL_DIR/dft"
   chmod +x "$INSTALL_DIR/dft"
   ln -sf "$INSTALL_DIR/dft" "$INSTALL_DIR/draft"
   echo "Installed dft and draft into $INSTALL_DIR"
 else
-  echo "Platform $OS/$ARCH differs from server binary; installing via cargo..."
+  echo "Platform $OS/$ARCH differs from server binary ($SERVER_OS/$SERVER_ARCH); installing via cargo..."
   cargo install --git https://github.com/Pathomphong-i/draft.git daft-cli
 fi
 "#,
-        base = base_url
+        base = escaped_base,
+        srv_os = expected_os,
+        srv_arch = expected_arch
     )
 }
 
 fn render_server_ui_html(state: &ServerState, req: &HttpRequest) -> String {
     let base_url = state.base_url_for(req);
+    let base_url_json = serde_json::to_string(&base_url)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let template = include_str!("server_ui.html");
     template
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
-        .replace("__SERVER_URL__", &base_url)
+        .replace("__SERVER_URL_JSON__", &base_url_json)
 }
 
 fn send_json<T: Serialize>(
@@ -5444,6 +6951,17 @@ fn send_response(
     body: &[u8],
     set_cookie: Option<&str>,
 ) {
+    send_response_with_headers(stream, status, content_type, body, set_cookie, &[]);
+}
+
+fn send_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    set_cookie: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -5458,12 +6976,36 @@ fn send_response(
     let cookie_hdr = set_cookie
         .map(|c| format!("Set-Cookie: {}\r\n", c))
         .unwrap_or_default();
+    let cors_hdr = env::var("DFT_CORS_ORIGIN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.contains('\r') && !v.contains('\n') && !v.contains('\0'))
+        .map(|origin| {
+            format!(
+                "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n",
+                origin
+            )
+        })
+        .unwrap_or_default();
+    let mut extra_str = String::new();
+    for (k, v) in extra_headers {
+        if !k.contains('\r')
+            && !k.contains('\n')
+            && !v.contains('\r')
+            && !v.contains('\n')
+            && !v.contains('\0')
+        {
+            extra_str.push_str(&format!("{}: {}\r\n", k, v));
+        }
+    }
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n{}{}{}Connection: close\r\n\r\n",
         status,
         reason,
         content_type,
         body.len(),
+        cors_hdr,
+        extra_str,
         cookie_hdr
     );
     let _ = stream.write_all(header.as_bytes());
@@ -5471,4 +7013,167 @@ fn send_response(
         let _ = stream.write_all(body);
     }
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_standard_vectors() {
+        let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1);
+        assert_eq!(
+            hex::encode(dk1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        let dk2 = pbkdf2_hmac_sha256(b"password", b"salt", 2);
+        assert_eq!(
+            hex::encode(dk2),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+    }
+
+    #[test]
+    fn password_verify_supports_pbkdf2_and_legacy_upgrade() {
+        let salt = "abcdef0123456789";
+        let legacy = legacy_hash_password("s3cr3tpass", salt);
+        assert_eq!(verify_password("s3cr3tpass", salt, &legacy), (true, true));
+        assert_eq!(verify_password("wrongpass!", salt, &legacy), (false, false));
+
+        let modern = hash_password("s3cr3tpass", salt);
+        assert!(modern.starts_with(PBKDF2_PREFIX));
+        assert_eq!(verify_password("s3cr3tpass", salt, &modern), (true, false));
+        assert_eq!(verify_password("wrongpass!", salt, &modern), (false, false));
+    }
+
+    #[test]
+    fn validate_ref_names_blocks_traversal_and_lockfiles() {
+        assert!(validate_server_ref_name("main").is_ok());
+        assert!(validate_server_ref_name("feature/auth-v2.1_ok").is_ok());
+        for bad in [
+            "",
+            "/main",
+            "main/",
+            "a//b",
+            "..",
+            ".",
+            "../users.json",
+            "a/../../users.json",
+            "a/./b",
+            "a\\b",
+            "a\0b",
+            "bad ref",
+            "bad\nref",
+            "main.lock",
+            "a/b.lock/c",
+            ".hidden",
+            "bad~1",
+        ] {
+            assert!(
+                validate_server_ref_name(bad).is_err(),
+                "expected '{}' to be rejected",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_slug_blocks_dotdot_tricks() {
+        assert_eq!(sanitize_slug("-..-"), "");
+        assert_eq!(sanitize_slug(".."), "");
+        assert_eq!(sanitize_slug(".-."), "");
+        assert_eq!(sanitize_slug("valid_repo-1.2"), "valid_repo-1.2");
+    }
+
+    #[test]
+    fn host_validation_blocks_injection() {
+        assert!(is_valid_http_host("localhost:3000"));
+        assert!(is_valid_http_host("draft.example.com"));
+        assert!(is_valid_http_host("[::1]:8080"));
+        assert!(!is_valid_http_host("evil.com\"</script>"));
+        assert!(!is_valid_http_host("evil.com/path"));
+        assert!(!is_valid_http_host("evil.com\r\nX-Injected: 1"));
+        assert!(!is_valid_http_host("evil.com:99999"));
+        assert!(!is_valid_http_host(""));
+    }
+
+    #[test]
+    fn ssrf_ip_filter_blocks_non_public_ranges() {
+        for blocked in [
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("fc00::1".parse().unwrap()),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+            IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()),
+        ] {
+            assert!(
+                is_forbidden_ssrf_ip(blocked),
+                "expected {} blocked",
+                blocked
+            );
+        }
+        assert!(!is_forbidden_ssrf_ip(IpAddr::V4(Ipv4Addr::new(
+            140, 82, 121, 4
+        ))));
+        assert!(!is_forbidden_ssrf_ip(IpAddr::V6(
+            "2606:4700:4700::1111".parse().unwrap()
+        )));
+        assert!(validate_public_migrate_url("/etc/passwd").is_err());
+        assert!(validate_public_migrate_url("git@github.com:org/repo.git").is_err());
+        assert!(validate_public_migrate_url("file:///tmp/repo").is_err());
+        assert!(validate_public_migrate_url("http://127.0.0.1:8080/repo").is_err());
+    }
+
+    #[test]
+    fn fence_violation_enforces_slash_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let terr_dir = tmp.path().join("territory");
+        fs::create_dir_all(&terr_dir).unwrap();
+        let fences = serde_json::json!([
+            { "path": "src/auth", "dimension": "main" },
+            { "path": "LICENSE", "dimension": "main" }
+        ]);
+        write_json_atomic(&terr_dir.join("fences.json"), &fences).unwrap();
+
+        assert_eq!(
+            check_fence_violation(tmp.path(), "src/auth/login.rs", "feature"),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            check_fence_violation(tmp.path(), "src/auth", "feature"),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            check_fence_violation(tmp.path(), "src/auth_utils.rs", "feature"),
+            None
+        );
+        assert_eq!(
+            check_fence_violation(tmp.path(), "LICENSE-MIT", "feature"),
+            None
+        );
+        assert_eq!(
+            check_fence_violation(tmp.path(), "src/auth/login.rs", "main"),
+            None
+        );
+    }
+
+    #[test]
+    fn install_script_uses_actual_host_os_and_arch() {
+        let script = render_dynamic_install_script("https://draft.example.com");
+        assert!(script.contains(&format!("SERVER_ARCH=\"{}\"", env::consts::ARCH)));
+        if env::consts::OS == "macos" {
+            assert!(script.contains("SERVER_OS=\"Darwin\""));
+        } else if env::consts::OS == "linux" {
+            assert!(script.contains("SERVER_OS=\"Linux\""));
+        }
+    }
 }
